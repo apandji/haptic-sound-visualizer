@@ -1,0 +1,1995 @@
+From c9667c0747c072476221964eef0a78e3a66bc12e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 17:05:16 +0000
+Subject: [PATCH] Store EEG per reading, record haptic events, raw signal and
+ baseline drives
+
+EEG band powers were saved as one JSON blob per trial at the end of the
+drive. That made individual samples hard to filter, lost the whole trial's
+EEG if one value was invalid, stored missing values as 0.0, and lost
+everything if the server stopped mid-drive.
+
+- brainwave_readings: one row per reading, written about once a second
+  while the trial runs and labeled from the drive log when it ends.
+  Invalid or missing values are NULL and the row is flagged exclude = 1.
+  brainwave_epochs stays readable for older trials but is no longer written.
+- trial_events: haptic onsets/offsets and speed-limit changes derived from
+  the drive log, on the same clock as the readings.
+- Raw EEG samples for each trial go to a gzipped CSV under eeg_raw/, with
+  the path stored on the trial.
+- Baseline drives: a Test page toggle runs a drive with haptics forced off
+  and tags the trial, so stimulated drives have a reference.
+- Analyze reads the new rows, marks lane alerts and speed-limit changes on
+  the band chart, and badges baseline trials.
+- A failed trial creation at simulation start is now printed instead of
+  being swallowed.
+- Databases created before this change are upgraded in place on startup.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Bqdd5t2hUgRN9NkG4U2Xve
+---
+ .../examples/carla_backend/constants.py       |   6 +
+ .../examples/carla_backend/drive_events.py    | 136 +++++
+ Carla/PythonAPI/examples/carla_backend/eeg.py | 152 +++++-
+ .../examples/carla_backend/routes_sim.py      |  14 +-
+ .../examples/carla_backend/routes_trials.py   |  11 +-
+ .../PythonAPI/examples/carla_backend/state.py |   3 +
+ .../carla_backend/trials_lifecycle.py         |  34 +-
+ Carla/PythonAPI/examples/db_store/__init__.py |  22 +-
+ .../examples/db_store/eeg_readings.py         | 135 +++++
+ Carla/PythonAPI/examples/db_store/schema.py   |  35 ++
+ .../examples/db_store/trial_events.py         |  55 +++
+ Carla/PythonAPI/examples/db_store/trials.py   |  10 +-
+ .../examples/eeg_service/__init__.py          |   1 +
+ Carla/PythonAPI/examples/eeg_service/board.py |  18 +-
+ .../examples/eeg_service/protocol.py          |  26 +-
+ .../examples/eeg_service/raw_recorder.py      | 151 ++++++
+ Carla/PythonAPI/examples/eeg_service/state.py |   1 +
+ .../examples/eeg_service/streaming.py         |   3 +
+ Carla/PythonAPI/examples/schema_v3.sql        |  54 +-
+ .../tests/test_eeg_readings_events.py         | 464 ++++++++++++++++++
+ Carla/PythonAPI/examples/tutorial.py          |   1 +
+ Carla/PythonAPI/examples/web/js/analyze.js    |  47 +-
+ Carla/PythonAPI/examples/web/js/test.js       |  10 +-
+ Carla/PythonAPI/examples/web/test.html        |   4 +
+ EEG_DATA.md                                   |  21 +
+ 25 files changed, 1346 insertions(+), 68 deletions(-)
+ create mode 100644 Carla/PythonAPI/examples/carla_backend/drive_events.py
+ create mode 100644 Carla/PythonAPI/examples/db_store/eeg_readings.py
+ create mode 100644 Carla/PythonAPI/examples/db_store/trial_events.py
+ create mode 100644 Carla/PythonAPI/examples/eeg_service/raw_recorder.py
+ create mode 100644 Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+ create mode 100644 EEG_DATA.md
+
+diff --git a/Carla/PythonAPI/examples/carla_backend/constants.py b/Carla/PythonAPI/examples/carla_backend/constants.py
+index 9e354ab..eade356 100644
+--- a/Carla/PythonAPI/examples/carla_backend/constants.py
++++ b/Carla/PythonAPI/examples/carla_backend/constants.py
+@@ -25,6 +25,12 @@ EEG_ENABLED = True
+ EEG_WS_PORT = 8766  # distinct from PORT (8765), which the HTTP server owns
+ EEG_WS_URL = f"ws://localhost:{EEG_WS_PORT}"
+ EEG_SCRIPT = BASE_DIR / "eeg_server.py"
++# One gzipped CSV of raw EEG samples per trial -- see eeg_service/raw_recorder.py.
++EEG_RAW_DIR = BASE_DIR / "eeg_raw"
++# Buffered readings are written to brainwave_readings once this many have
++# arrived (~1s at the 10Hz update rate), so a crash mid-drive loses about a
++# second of EEG rather than the whole trial.
++EEG_FLUSH_EVERY = 10
+ 
+ SLOT_LABELS = {
+     "disruptive_minus": "Disruptive − (far under speed limit)",
+diff --git a/Carla/PythonAPI/examples/carla_backend/drive_events.py b/Carla/PythonAPI/examples/carla_backend/drive_events.py
+new file mode 100644
+index 0000000..362aa4d
+--- /dev/null
++++ b/Carla/PythonAPI/examples/carla_backend/drive_events.py
+@@ -0,0 +1,136 @@
++# file: carla_backend/drive_events.py
++"""Turning a trial's drive-log CSV into discrete, timestamped events.
++
++The CSV records the haptic state on every simulation frame (~60/s). For
++"what did the brain do when a haptic came on" analysis that is the wrong
++shape -- you want one row per onset and offset. This run-length-encodes
++three independent things into db.trial_events rows:
++
++- the speed-zone haptic (whichever of the five zone volumes is loudest, or
++  nothing when all are near-silent)        -> haptic_onset / haptic_offset
++- the left lane alert, and the right one   -> haptic_onset / haptic_offset
++- the posted speed limit                   -> speed_limit_change
++
++Lane alerts are tracked separately from the speed zone (rather than taking
++priority over it, as the per-reading phase label in eeg.py does) so a zone
++that stays on underneath an alert isn't reported as switching off and on.
++
++Timestamps are wall-clock epoch milliseconds, the same clock as
++brainwave_readings.timestamp_ms.
++"""
++
++import csv
++from datetime import datetime
++
++from .constants import HAPTIC_VOLUME_COLUMNS
++
++HAPTIC_ONSET = "haptic_onset"
++HAPTIC_OFFSET = "haptic_offset"
++SPEED_LIMIT_CHANGE = "speed_limit_change"
++DERIVED_EVENT_TYPES = (HAPTIC_ONSET, HAPTIC_OFFSET, SPEED_LIMIT_CHANGE)
++
++_TRUTHY = ("1", "1.0", "True", "true", True, 1)
++_SILENT_BELOW = 0.01
++
++
++def _dominant_zone(row: dict):
++    """The loudest speed-zone haptic in a CSV row (e.g. 'attentive_plus'), or
++    None when every zone is near-silent."""
++    best_col, best_val = None, 0.0
++    for col in HAPTIC_VOLUME_COLUMNS:
++        try:
++            val = float(row.get(col) or 0.0)
++        except (TypeError, ValueError):
++            val = 0.0
++        if val > best_val:
++            best_val, best_col = val, col
++    if best_col is None or best_val < _SILENT_BELOW:
++        return None
++    return best_col[: -len("_haptic")]
++
++
++def _speed_limit(row: dict):
++    try:
++        return float(row.get("speed_limit_kmh") or row.get("speed_limit") or "")
++    except (TypeError, ValueError):
++        return None
++
++
++def _row_timestamp_ms(row: dict):
++    ts_str = row.get("timestamp")
++    if not ts_str:
++        return None
++    try:
++        return int(datetime.fromisoformat(ts_str).timestamp() * 1000)
++    except ValueError:
++        return None
++
++
++def build_csv_events(csv_path: str, include_haptics: bool = True) -> list:
++    """Parse a drive-log CSV into a time-ordered list of event dicts
++    (event_type, phase, timestamp_ms, details) ready for
++    db.replace_trial_events. Returns [] on any parse failure.
++
++    include_haptics=False (baseline drives, where haptics are off) keeps
++    only the speed-limit changes.
++    """
++    events = []
++    # channel name -> (label, onset_ms) for whatever is currently on
++    open_segments = {}
++    last_limit = None
++    last_ts = None
++
++    def close(channel, ts_ms):
++        label, onset_ms = open_segments.pop(channel)
++        duration = {"duration_ms": ts_ms - onset_ms}
++        # The onset row was appended when the segment opened; fill in how
++        # long it turned out to last.
++        for event in reversed(events):
++            if event["event_type"] == HAPTIC_ONSET and event["phase"] == label \
++                    and event["timestamp_ms"] == onset_ms:
++                event["details"] = dict(duration)
++                break
++        events.append({"event_type": HAPTIC_OFFSET, "phase": label,
++                       "timestamp_ms": ts_ms, "details": dict(duration)})
++
++    def update(channel, label, ts_ms):
++        current = open_segments.get(channel)
++        if current is not None and current[0] == label:
++            return
++        if current is not None:
++            close(channel, ts_ms)
++        if label is not None:
++            open_segments[channel] = (label, ts_ms)
++            events.append({"event_type": HAPTIC_ONSET, "phase": label,
++                           "timestamp_ms": ts_ms, "details": None})
++
++    try:
++        with open(csv_path, newline="", encoding="utf-8") as f:
++            for row in csv.DictReader(f):
++                ts_ms = _row_timestamp_ms(row)
++                if ts_ms is None:
++                    continue
++                last_ts = ts_ms
++
++                limit = _speed_limit(row)
++                if limit is not None:
++                    if last_limit is not None and limit != last_limit:
++                        events.append({"event_type": SPEED_LIMIT_CHANGE, "phase": None,
++                                       "timestamp_ms": ts_ms,
++                                       "details": {"from": last_limit, "to": limit}})
++                    last_limit = limit
++
++                if include_haptics:
++                    update("zone", _dominant_zone(row), ts_ms)
++                    update("left", "left_alert" if row.get("left_alert") in _TRUTHY else None, ts_ms)
++                    update("right", "right_alert" if row.get("right_alert") in _TRUTHY else None, ts_ms)
++    except Exception:
++        return []
++
++    # Anything still on when the log ends is closed at the last frame.
++    if last_ts is not None:
++        for channel in list(open_segments):
++            close(channel, last_ts)
++
++    events.sort(key=lambda event: event["timestamp_ms"])
++    return events
+diff --git a/Carla/PythonAPI/examples/carla_backend/eeg.py b/Carla/PythonAPI/examples/carla_backend/eeg.py
+index 842c18b..e599821 100644
+--- a/Carla/PythonAPI/examples/carla_backend/eeg.py
++++ b/Carla/PythonAPI/examples/carla_backend/eeg.py
+@@ -6,9 +6,12 @@ sibling haptic-sound-visualizer repo) and speaks a small WebSocket
+ protocol -- see that file's docstring. This server connects to it as a
+ client; the browser never talks to eeg_server.py directly. Live readings
+ are forwarded to the browser over the existing SSE stream as a new "eeg"
+-event, and buffered per-trial so they can be phase-tagged against the
+-trial's CSV (which has ground-truth haptic state at 60Hz, unlike the
+-coarse 0.25s-polled sim_telemetry.json) and saved once the trial ends.
++event, and written to db.brainwave_readings about once a second while the
++trial runs (phase 'unlabeled'). Once the trial ends and its CSV is
++available -- it has ground-truth haptic state at 60Hz, unlike the coarse
++0.25s-polled sim_telemetry.json -- each reading is labeled with the haptic
++that was active, and the haptic onsets/offsets are saved as trial_events.
++eeg_server.py also writes the raw samples for each trial to its own file.
+ Every step here is best-effort: if eeg_server.py isn't running, or
+ websockets/brainflow aren't installed, driving trials must work exactly
+ as they did before this feature existed, just without an EEG record.
+@@ -18,10 +21,15 @@ import json
+ import subprocess
+ import sys
+ import threading
++from datetime import datetime
++from pathlib import Path
+ 
+ from . import state
+-from .constants import EEG_ENABLED, EEG_SCRIPT, EEG_WS_PORT, EEG_WS_URL, HAPTIC_VOLUME_COLUMNS
++from .constants import (
++    EEG_ENABLED, EEG_FLUSH_EVERY, EEG_RAW_DIR, EEG_SCRIPT, EEG_WS_PORT, EEG_WS_URL, HAPTIC_VOLUME_COLUMNS,
++)
+ from .deps import asyncio, db, websockets
++from .drive_events import DERIVED_EVENT_TYPES, build_csv_events
+ from .sse import broadcast
+ 
+ 
+@@ -106,10 +114,15 @@ def _handle_eeg_message(payload: dict):
+         return
+ 
+     data = payload.get("data") or {}
++    flush_now = False
+     with state._eeg_lock:
+         trial_id = state._eeg_current_trial
+         if trial_id is not None:
+-            state._eeg_readings_by_trial.setdefault(trial_id, []).append(data)
++            buffered = state._eeg_readings_by_trial.setdefault(trial_id, [])
++            buffered.append(data)
++            flush_now = len(buffered) >= EEG_FLUSH_EVERY
++    if flush_now:
++        flush_trial_readings(trial_id)
+     # The Test page's live panel shows per-channel RMS/quality plus source
+     # and band-power info (matching haptic-sound-visualizer's signal-quality
+     # display) -- the full reading is still buffered above for post-hoc
+@@ -145,6 +158,12 @@ async def _eeg_client_main():
+                 state._eeg_ws = ws
+                 print(f"[server] Connected to EEG server at {EEG_WS_URL}")
+                 await ws.send(json.dumps({"command": "start"}))
++                # A reconnect in the middle of a trial (eeg_server.py
++                # restarted, or the socket dropped) would otherwise leave the
++                # raw recording stopped for the rest of the drive.
++                context = _current_context_command()
++                if context is not None:
++                    await ws.send(json.dumps(context))
+                 async for message in ws:
+                     try:
+                         _handle_eeg_message(json.loads(message))
+@@ -199,6 +218,78 @@ def eeg_send(cmd_dict: dict):
+         print(f"[server] Failed to send EEG command {cmd_dict}: {e}")
+ 
+ 
++def trial_raw_path(trial_id: int) -> str:
++    """Pick (and remember) the file eeg_server.py should write this trial's
++    raw EEG samples to."""
++    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
++    path = str(EEG_RAW_DIR / f"trial_{trial_id:05d}_{stamp}.csv.gz")
++    with state._eeg_lock:
++        state._eeg_raw_path_by_trial[trial_id] = path
++    return path
++
++
++def _current_context_command():
++    """The set_context command for whichever trial is live right now, or None."""
++    with state._eeg_lock:
++        trial_id = state._eeg_current_trial
++        if trial_id is None:
++            return None
++        return {
++            "command": "set_context",
++            "session_id": state._eeg_current_session,
++            "trial_id": trial_id,
++            "phase": None,
++            "raw_path": state._eeg_raw_path_by_trial.get(trial_id),
++        }
++
++
++def begin_trial_eeg(trial_id: int, session_id: "int | None"):
++    """Mark a trial live: start buffering its readings and tell eeg_server.py
++    to start its raw recording."""
++    with state._eeg_lock:
++        state._eeg_current_trial = trial_id
++        state._eeg_current_session = session_id
++        state._eeg_readings_by_trial[trial_id] = []
++    trial_raw_path(trial_id)
++    eeg_send(_current_context_command())
++
++
++def end_trial_eeg(trial_id: int):
++    """Mark a trial no longer live: stop eeg_server.py's raw recording, write
++    out whatever readings are still buffered, and record the raw file's path
++    on the trial if eeg_server.py actually created it."""
++    eeg_send({"command": "set_context", "session_id": None, "trial_id": None, "phase": None})
++    with state._eeg_lock:
++        if state._eeg_current_trial == trial_id:
++            state._eeg_current_trial = None
++            state._eeg_current_session = None
++        raw_path = state._eeg_raw_path_by_trial.pop(trial_id, None)
++    flush_trial_readings(trial_id)
++    if raw_path and db is not None and Path(raw_path).exists():
++        try:
++            db.update_trial(trial_id, eeg_raw_path=raw_path)
++        except Exception as exc:
++            print(f"[server] Could not record raw EEG path for trial {trial_id}: {exc}")
++
++
++def flush_trial_readings(trial_id: int):
++    """Write a trial's buffered readings to brainwave_readings. On a database
++    error the readings go back in the buffer for the next attempt."""
++    with state._eeg_lock:
++        pending = state._eeg_readings_by_trial.get(trial_id)
++        if not pending:
++            return
++        state._eeg_readings_by_trial[trial_id] = []
++    if db is None:
++        return
++    try:
++        db.insert_brainwave_readings(trial_id, pending)
++    except Exception as exc:
++        print(f"[server] EEG readings save failed for trial {trial_id} (will retry): {exc}")
++        with state._eeg_lock:
++            state._eeg_readings_by_trial[trial_id] = pending + state._eeg_readings_by_trial.get(trial_id, [])
++
++
+ def _phase_label_for_csv_row(row: dict) -> str:
+     """Derive one EEG phase label from a drive_log CSV row. Lane alerts take
+     priority over speed-zone haptics -- they're discrete, salient, directional
+@@ -271,27 +362,36 @@ def _phase_for_ts(ts_ms: int, index: list) -> str:
+ 
+ 
+ def link_trial_eeg(trial_id: int, csv_path: str):
+-    """Pop this trial's buffered EEG readings, phase-tag them against the
+-    now-available CSV, and persist one brainwave_epochs row. Called from
+-    csv_link.link_trial_paths right after that function saves the trial's
+-    other CSV-derived artifacts -- same "wait for the CSV, then derive"
+-    pattern. Fully best-effort: EEG problems never affect the trial's
+-    driving record."""
+-    with state._eeg_lock:
+-        readings = state._eeg_readings_by_trial.pop(trial_id, [])
+-    if not readings or db is None:
++    """Label this trial's saved EEG readings against the now-available CSV,
++    and save the haptic onsets/offsets and speed-limit changes it contains as
++    trial_events. Called from csv_link.link_trial_paths right after that
++    function saves the trial's other CSV-derived artifacts -- same "wait for
++    the CSV, then derive" pattern. A baseline drive (haptics off) has every
++    reading labeled 'baseline' and gets no haptic events. Fully best-effort:
++    EEG problems never affect the trial's driving record."""
++    if db is None:
+         return
++    flush_trial_readings(trial_id)
++    with state._eeg_lock:
++        if state._eeg_current_trial != trial_id:
++            state._eeg_readings_by_trial.pop(trial_id, None)
+     try:
+-        csv_index = _build_csv_phase_index(csv_path)
+-        timestamps_ms = [int(r["timestamp_ms"]) for r in readings]
+-        phase = [_phase_for_ts(t, csv_index) for t in timestamps_ms]
+-        signal_quality = [r.get("signal_quality") for r in readings]
+-        bands = {
+-            f"{band}_{kind}": [float(r.get(f"{band}_{kind}", 0.0)) for r in readings]
+-            for band in ("delta", "theta", "alpha", "beta", "gamma")
+-            for kind in ("abs", "rel")
+-        }
+-        db.save_brainwave_epoch(trial_id, timestamps_ms, phase, bands, signal_quality=signal_quality)
+-        print(f"[server] Saved {len(readings)} EEG readings for trial {trial_id}")
++        trial = db.get_trial(trial_id) or {}
++        is_baseline = bool(trial.get("is_baseline"))
++
++        events = build_csv_events(csv_path, include_haptics=not is_baseline)
++        db.replace_trial_events(trial_id, events, DERIVED_EVENT_TYPES)
++
++        readings = db.get_reading_timestamps(trial_id)
++        if not readings:
++            print(f"[server] Saved {len(events)} events for trial {trial_id} (no EEG readings)")
++            return
++        if is_baseline:
++            labels = [(reading_id, "baseline") for reading_id, _ in readings]
++        else:
++            csv_index = _build_csv_phase_index(csv_path)
++            labels = [(reading_id, _phase_for_ts(ts, csv_index)) for reading_id, ts in readings]
++        db.set_reading_phases(labels)
++        print(f"[server] Labeled {len(readings)} EEG readings and saved {len(events)} events for trial {trial_id}")
+     except Exception as exc:
+-        print(f"[server] EEG epoch save failed for trial {trial_id}: {exc}")
++        print(f"[server] EEG labeling failed for trial {trial_id}: {exc}")
+diff --git a/Carla/PythonAPI/examples/carla_backend/routes_sim.py b/Carla/PythonAPI/examples/carla_backend/routes_sim.py
+index 0a823b0..75acbe1 100644
+--- a/Carla/PythonAPI/examples/carla_backend/routes_sim.py
++++ b/Carla/PythonAPI/examples/carla_backend/routes_sim.py
+@@ -183,6 +183,10 @@ class RoutesSimMixin:
+         if scenario and scenario.get("spawn"):
+             control_config["spawn_transform"] = scenario["spawn"]
+ 
++        # A baseline drive is an ordinary drive with haptics forced off, and
++        # its trial is tagged so analysis can use it as the reference.
++        baseline = bool(body.get("baseline"))
++
+         run_tutorial = bool(body.get("run_tutorial"))
+         if run_tutorial and state.CARLA_MOCK:
+             self._error(
+@@ -210,6 +214,7 @@ class RoutesSimMixin:
+                     # Trial DB row at the moment real data-logging actually
+                     # begins (tutorial driving itself is never logged).
+                     "session_id": body.get("session_id"),
++                    "baseline": baseline,
+                 }
+ 
+         write_sim_control("running", control_config)
+@@ -232,9 +237,14 @@ class RoutesSimMixin:
+                 auto_trial = start_trial_internal(
+                     session_id=body.get("session_id"),
+                     active_type=active_type,
++                    baseline=baseline,
+                 )
+                 auto_trial_id = auto_trial.get("id") if auto_trial else None
+-            except Exception:
++            except Exception as exc:
++                # The sim still starts, but nothing from this drive will be
++                # saved -- say so instead of failing silently.
++                print(f"[server] WARNING: could not create a trial for this drive "
++                      f"(session_id={body.get('session_id')!r}); it will not be recorded: {exc}")
+                 auto_trial_id = None
+ 
+         # Reset log and open file for subprocess output
+@@ -254,7 +264,7 @@ class RoutesSimMixin:
+         # since the last flush never reaches sim_stdout.log.
+         cmd = [sys.executable, "-u", script, "--server-mode"]
+         flags = {
+-            "disable_haptics": bool(body.get("disable_haptics")),
++            "disable_haptics": bool(body.get("disable_haptics")) or baseline,
+             "disable_lane_assist": bool(body.get("disable_lane_assist")),
+             "disable_speed_regulation": bool(body.get("disable_speed_regulation")),
+         }
+diff --git a/Carla/PythonAPI/examples/carla_backend/routes_trials.py b/Carla/PythonAPI/examples/carla_backend/routes_trials.py
+index 081a877..35eefe6 100644
+--- a/Carla/PythonAPI/examples/carla_backend/routes_trials.py
++++ b/Carla/PythonAPI/examples/carla_backend/routes_trials.py
+@@ -96,7 +96,9 @@ class RoutesTrialsMixin:
+             self._error("DB not available", 503)
+             return
+         try:
+-            epoch = db.get_brainwave_epoch(trial_id)
++            # Per-reading rows are the current storage; trials recorded
++            # before that change only have the legacy one-blob epoch.
++            epoch = db.get_brainwave_readings(trial_id) or db.get_brainwave_epoch(trial_id)
+             if epoch is None:
+                 self._json_response({"available": False})
+                 return
+@@ -110,7 +112,13 @@ class RoutesTrialsMixin:
+                 "timestamps_ms": timestamps_ms,
+                 "phase": epoch["phase"],
+                 "signal_quality": epoch["signal_quality"],
++                "exclude": epoch.get("exclude"),
+                 "bands": epoch["bands"],
++                "events": [
++                    {**event, "elapsed": (event["timestamp_ms"] - t0) / 1000.0}
++                    for event in db.get_trial_events(trial_id)
++                    if event["timestamp_ms"] is not None
++                ],
+             })
+         except Exception as e:
+             self._error(str(e), 500)
+@@ -132,6 +140,7 @@ class RoutesTrialsMixin:
+                 session_id=body.get("session_id"),
+                 name=body.get("name") or None,
+                 active_type=active_type,
++                baseline=bool(body.get("baseline")),
+             )
+             # Tell the sim to start logging for this trial. If a scenario is
+             # currently active, carry its speed-limit override through too --
+diff --git a/Carla/PythonAPI/examples/carla_backend/state.py b/Carla/PythonAPI/examples/carla_backend/state.py
+index b8b49ef..40a4c90 100644
+--- a/Carla/PythonAPI/examples/carla_backend/state.py
++++ b/Carla/PythonAPI/examples/carla_backend/state.py
+@@ -39,6 +39,9 @@ _eeg_ws = None  # live websocket connection to eeg_server.py, or None
+ _eeg_lock = threading.Lock()
+ _eeg_readings_by_trial: "dict[int, list]" = {}
+ _eeg_current_trial: "int | None" = None
++_eeg_current_session: "int | None" = None
++# trial_id -> path of that trial's raw EEG recording (see eeg.trial_raw_path)
++_eeg_raw_path_by_trial: "dict[int, str]" = {}
+ 
+ # Connection-level status surfaced to the browser as an "eeg_status" SSE event
+ # -- distinct from per-reading signal quality (broadcast separately as "eeg").
+diff --git a/Carla/PythonAPI/examples/carla_backend/trials_lifecycle.py b/Carla/PythonAPI/examples/carla_backend/trials_lifecycle.py
+index 3090401..cacb22a 100644
+--- a/Carla/PythonAPI/examples/carla_backend/trials_lifecycle.py
++++ b/Carla/PythonAPI/examples/carla_backend/trials_lifecycle.py
+@@ -9,7 +9,7 @@ from . import state
+ from .constants import SIM_TRIAL_RESULT_FILE
+ from .csv_link import wait_and_link_csv
+ from .deps import db
+-from .eeg import eeg_send
++from .eeg import begin_trial_eeg, end_trial_eeg
+ from .sim_control_file import write_sim_control
+ from .sse import broadcast
+ 
+@@ -18,9 +18,12 @@ def start_trial_internal(
+     session_id: "int | None" = None,
+     name: "str | None" = None,
+     active_type: str = "Any",
++    baseline: bool = False,
+ ) -> dict:
+     """Shared trial-start bookkeeping used by both the HTTP trial endpoint and
+-    the sim-start auto-trial (when the selected scenario has an active_type)."""
++    the sim-start auto-trial (when the selected scenario has an active_type).
++    `baseline` marks a baseline drive -- haptics off, used as the reference
++    the stimulated drives are compared against."""
+     audio_assignments = {}
+     if db is not None:
+         try:
+@@ -38,19 +41,17 @@ def start_trial_internal(
+             "audio_assignments": audio_assignments,
+             "scenario_id": state._current_scenario_id,
+             "scenario_name": state._current_scenario_name,
++            "is_baseline": bool(baseline),
+         }
+ 
+     trial_id = db.create_trial(session_id=session_id, name=name, metadata=metadata, active_type=active_type)
+     trial = db.get_trial(trial_id)
+     with state._state_lock:
+         state._active_trial_id = trial_id
+-    with state._eeg_lock:
+-        state._eeg_current_trial = trial_id
+-        state._eeg_readings_by_trial[trial_id] = []
+     # Streaming itself is already running continuously (started as soon as
+-    # eeg_server.py connects, see eeg._eeg_client_main) -- this just tells it
+-    # which trial is now "live" for its own state tracking.
+-    eeg_send({"command": "set_context", "session_id": session_id, "trial_id": trial_id, "phase": None})
++    # eeg_server.py connects, see eeg._eeg_client_main) -- this tells it
++    # which trial is now "live" and where to write that trial's raw samples.
++    begin_trial_eeg(trial_id, session_id)
+     broadcast("trial_status", {"active_trial_id": trial_id, "running": True})
+     return trial
+ 
+@@ -92,15 +93,14 @@ def stop_trial_internal(
+     write_sim_control("stop_trial")
+ 
+     # Streaming itself keeps running (it's not tied to trial lifecycle, see
+-    # eeg._eeg_client_main) -- just clear eeg_server.py's context and this
+-    # server's own trial-active flag. The buffered readings stay in
+-    # state._eeg_readings_by_trial[trial_id] -- eeg.link_trial_eeg (called
+-    # from csv_link.link_trial_paths, once this trial's CSV is available)
+-    # pops and persists them.
+-    eeg_send({"command": "set_context", "session_id": None, "trial_id": None, "phase": None})
+-    with state._eeg_lock:
+-        if state._eeg_current_trial == trial_id:
+-            state._eeg_current_trial = None
++    # eeg._eeg_client_main) -- this clears eeg_server.py's context (which
++    # ends the raw recording) and saves any readings still buffered. They
++    # are labeled later by eeg.link_trial_eeg (called from
++    # csv_link.link_trial_paths, once this trial's CSV is available).
++    try:
++        end_trial_eeg(trial_id)
++    except Exception as exc:
++        print(f"[server] EEG wrap-up failed for trial {trial_id}: {exc}")
+ 
+     db.stop_trial(trial_id, csv_path=csv_path, plot_path=plot_path, plot_json_path=plot_json_path)
+     if notes is not None:
+diff --git a/Carla/PythonAPI/examples/db_store/__init__.py b/Carla/PythonAPI/examples/db_store/__init__.py
+index b878355..9cd5900 100644
+--- a/Carla/PythonAPI/examples/db_store/__init__.py
++++ b/Carla/PythonAPI/examples/db_store/__init__.py
+@@ -4,9 +4,10 @@
+ Backed by schema_v3.sql (the "Combined Schema" shared with the sibling
+ haptic-sound-visualizer project). Carla only exercises the active-testing
+ half of the schema (participants, sessions, trials/active_trials, scenarios,
+-patterns) -- passive_trials/survey/responses/trial_events/brainwave_epochs
+-tables exist (created by schema_v3.sql) but nothing here reads or writes
+-them yet.
++patterns, brainwave_readings, trial_events) -- passive_trials/survey/
++responses tables exist (created by schema_v3.sql) but nothing here reads or
++writes them yet. brainwave_epochs is read-only legacy storage, superseded
++by brainwave_readings.
+ 
+ Two things schema_v3.sql doesn't have a place for, handled locally:
+   - Live haptic audio-slot config (the old `audio_assignments` table) is
+@@ -34,7 +35,9 @@ Module map:
+ - sessions.py           — CRUD for sessions.
+ - scenarios.py          — CRUD for scenarios.
+ - trials.py             — CRUD for trials/active_trials; haptic-pattern resolution.
+-- eeg_epochs.py         — brainwave epoch storage.
++- eeg_readings.py       — brainwave readings, one row per EEG reading.
++- trial_events.py       — haptic onset/offset and speed-limit-change events.
++- eeg_epochs.py         — legacy one-blob-per-trial EEG storage (read-only now).
+ - audio_assignments.py  — the live haptic audio-slot config table.
+ 
+ db.py, one directory up, is a thin shim around this package.
+@@ -43,6 +46,13 @@ db.py, one directory up, is a thin shim around this package.
+ from .audio_assignments import get_audio_assignments, save_audio_assignments
+ from .constants import ACTIVE_TYPES, DEFAULT_AUDIO_ASSIGNMENTS, HAPTIC_SLOTS, MIX_MODES, get_haptic_slots
+ from .eeg_epochs import get_brainwave_epoch, save_brainwave_epoch
++from .eeg_readings import (
++    get_brainwave_readings,
++    get_reading_timestamps,
++    insert_brainwave_readings,
++    set_reading_phases,
++    set_readings_excluded,
++)
+ from .maps import (
+     MAPS_REGISTRY,
+     OPT_CAPABLE_MAPS,
+@@ -55,6 +65,7 @@ from .participants import get_or_create_dev_session_id, resolve_participant_from
+ from .scenarios import create_scenario, delete_scenario, get_scenario, get_scenarios, update_scenario
+ from .schema import init_db
+ from .sessions import create_session, delete_session, get_session, get_sessions, update_session
++from .trial_events import get_trial_events, replace_trial_events
+ from .trials import create_trial, delete_trial, get_trial, get_trials, stop_trial, update_trial
+ 
+ __all__ = [
+@@ -67,5 +78,8 @@ __all__ = [
+     "get_scenarios", "get_scenario", "create_scenario", "update_scenario", "delete_scenario",
+     "get_trials", "get_trial", "create_trial", "stop_trial", "update_trial", "delete_trial",
+     "save_brainwave_epoch", "get_brainwave_epoch",
++    "insert_brainwave_readings", "get_brainwave_readings", "get_reading_timestamps",
++    "set_reading_phases", "set_readings_excluded",
++    "replace_trial_events", "get_trial_events",
+     "get_audio_assignments", "save_audio_assignments",
+ ]
+diff --git a/Carla/PythonAPI/examples/db_store/eeg_readings.py b/Carla/PythonAPI/examples/db_store/eeg_readings.py
+new file mode 100644
+index 0000000..b355d3e
+--- /dev/null
++++ b/Carla/PythonAPI/examples/db_store/eeg_readings.py
+@@ -0,0 +1,135 @@
++# file: db_store/eeg_readings.py
++"""Brainwave readings (EEG) -- one row per reading, see schema_v3.sql.
++
++Replaces the one-JSON-blob-per-trial brainwave_epochs storage: rows can be
++filtered, flagged and aggregated in plain SQL, a bad value costs one row
++instead of the whole trial, and readings are written while the trial runs
++rather than only at the end.
++"""
++
++import math
++
++from .conn import connect
++
++BANDS = ("delta", "theta", "alpha", "beta", "gamma")
++BAND_COLUMNS = tuple(f"{band}_{kind}" for kind in ("abs", "rel") for band in BANDS)
++
++UNLABELED = "unlabeled"
++INVALID_VALUE_REASON = "invalid_value"
++
++
++def _finite_or_none(value):
++    """A finite float, or None for anything missing / non-numeric / NaN / inf."""
++    if value is None or isinstance(value, bool):
++        return None
++    try:
++        number = float(value)
++    except (TypeError, ValueError):
++        return None
++    return number if math.isfinite(number) else None
++
++
++def _int_or_none(value):
++    number = _finite_or_none(value)
++    return int(number) if number is not None else None
++
++
++def insert_brainwave_readings(trial_id: int, readings: list, phase: str = UNLABELED) -> int:
++    """Append raw reading dicts (as sent by eeg_server.py) for a trial.
++
++    A band value that is missing or not a finite number is stored as NULL and
++    the row is flagged exclude=1 / exclude_reason='invalid_value'. A reading
++    with no usable timestamp is dropped. Returns the number of rows written.
++    """
++    rows = []
++    for reading in readings:
++        timestamp_ms = _int_or_none(reading.get("timestamp_ms"))
++        if timestamp_ms is None:
++            continue
++        bands = [_finite_or_none(reading.get(col)) for col in BAND_COLUMNS]
++        invalid = any(value is None for value in bands)
++        rows.append((
++            trial_id, timestamp_ms, phase, _int_or_none(reading.get("signal_quality")),
++            *bands, 1 if invalid else 0, INVALID_VALUE_REASON if invalid else None,
++        ))
++    if not rows:
++        return 0
++    columns = ("trial_id", "timestamp_ms", "phase", "signal_quality", *BAND_COLUMNS,
++               "exclude", "exclude_reason")
++    with connect() as conn:
++        conn.executemany(
++            f"INSERT INTO brainwave_readings ({', '.join(columns)}) "
++            f"VALUES ({', '.join('?' for _ in columns)})",
++            rows,
++        )
++        conn.commit()
++    return len(rows)
++
++
++def get_reading_timestamps(trial_id: int) -> list:
++    """[(reading_id, timestamp_ms)] for a trial, in time order."""
++    with connect() as conn:
++        return [
++            (row["reading_id"], row["timestamp_ms"])
++            for row in conn.execute(
++                "SELECT reading_id, timestamp_ms FROM brainwave_readings "
++                "WHERE trial_id = ? ORDER BY timestamp_ms, reading_id",
++                (trial_id,),
++            )
++        ]
++
++
++def set_reading_phases(phase_by_reading_id: list):
++    """Apply [(reading_id, phase)] labels."""
++    if not phase_by_reading_id:
++        return
++    with connect() as conn:
++        conn.executemany(
++            "UPDATE brainwave_readings SET phase = ? WHERE reading_id = ?",
++            [(phase, reading_id) for reading_id, phase in phase_by_reading_id],
++        )
++        conn.commit()
++
++
++def set_readings_excluded(trial_id: int, start_ms: int, end_ms: int,
++                          exclude: bool = True, reason: str = None) -> int:
++    """Flag (or un-flag) every reading of a trial with start_ms <= timestamp_ms
++    <= end_ms. Rows flagged for an invalid value stay flagged. Returns the
++    number of rows changed."""
++    with connect() as conn:
++        if exclude:
++            cursor = conn.execute(
++                "UPDATE brainwave_readings SET exclude = 1, exclude_reason = ? "
++                "WHERE trial_id = ? AND timestamp_ms BETWEEN ? AND ? AND exclude = 0",
++                (reason, trial_id, start_ms, end_ms),
++            )
++        else:
++            cursor = conn.execute(
++                "UPDATE brainwave_readings SET exclude = 0, exclude_reason = NULL "
++                "WHERE trial_id = ? AND timestamp_ms BETWEEN ? AND ? AND exclude = 1 "
++                "AND (exclude_reason IS NULL OR exclude_reason != ?)",
++                (trial_id, start_ms, end_ms, INVALID_VALUE_REASON),
++            )
++        conn.commit()
++        return cursor.rowcount
++
++
++def get_brainwave_readings(trial_id: int) -> dict:
++    """A trial's readings as parallel lists (the same shape get_brainwave_epoch
++    returns, plus `exclude`), or None if the trial has no reading rows."""
++    with connect() as conn:
++        rows = conn.execute(
++            "SELECT * FROM brainwave_readings WHERE trial_id = ? ORDER BY timestamp_ms, reading_id",
++            (trial_id,),
++        ).fetchall()
++    if not rows:
++        return None
++    return {
++        "trial_id": trial_id,
++        "sample_count": len(rows),
++        "timestamps_ms": [row["timestamp_ms"] for row in rows],
++        "phase": [row["phase"] for row in rows],
++        "signal_quality": [row["signal_quality"] for row in rows],
++        "exclude": [row["exclude"] for row in rows],
++        "bands": {col: [row[col] for row in rows] for col in BAND_COLUMNS},
++    }
+diff --git a/Carla/PythonAPI/examples/db_store/schema.py b/Carla/PythonAPI/examples/db_store/schema.py
+index 22acf1b..98408aa 100644
+--- a/Carla/PythonAPI/examples/db_store/schema.py
++++ b/Carla/PythonAPI/examples/db_store/schema.py
+@@ -29,6 +29,32 @@ def _ensure_schema(conn: sqlite3.Connection):
+     conn.executescript(connmod.SCHEMA_PATH.read_text(encoding="utf-8"))
+ 
+ 
++def _schema_block(name: str) -> str:
++    """The SQL between `-- BEGIN <name>` and `-- END <name>` in schema_v3.sql,
++    so tables added after a database was first created have one definition."""
++    text = connmod.SCHEMA_PATH.read_text(encoding="utf-8")
++    start = text.index(f"-- BEGIN {name}")
++    return text[start:text.index(f"-- END {name}", start)]
++
++
++def _ensure_eeg_tables(conn: sqlite3.Connection):
++    """Bring a database created before per-reading EEG storage up to date."""
++    has_readings = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'brainwave_readings'"
++    ).fetchone()
++    if not has_readings:
++        conn.executescript(_schema_block("brainwave_readings"))
++    # trial_events used to restrict phase to 'baseline'/'stimulation', which
++    # rejects driving haptic labels. Nothing ever wrote to it, so recreate.
++    events_sql = conn.execute(
++        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trial_events'"
++    ).fetchone()
++    if events_sql and "CHECK (phase IN" in (events_sql[0] or ""):
++        conn.execute("DROP TABLE trial_events")
++        conn.executescript(_schema_block("trial_events"))
++        conn.execute("CREATE INDEX IF NOT EXISTS idx_trial_events_trial_time ON trial_events(trial_id, timestamp_ms)")
++
++
+ def _ensure_audio_assignments_table(conn: sqlite3.Connection):
+     conn.execute("""
+         CREATE TABLE IF NOT EXISTS audio_assignments (
+@@ -65,6 +91,15 @@ def init_db():
+             conn.execute("ALTER TABLE active_trials ADD COLUMN notes TEXT")
+         except sqlite3.OperationalError:
+             pass
++        try:
++            conn.execute("ALTER TABLE active_trials ADD COLUMN eeg_raw_path TEXT")
++        except sqlite3.OperationalError:
++            pass
++        try:
++            conn.execute("ALTER TABLE active_trials ADD COLUMN is_baseline INTEGER NOT NULL DEFAULT 0")
++        except sqlite3.OperationalError:
++            pass
++        _ensure_eeg_tables(conn)
+         try:
+             conn.execute("ALTER TABLE scenarios ADD COLUMN speed_limits TEXT NOT NULL DEFAULT '[]'")
+         except sqlite3.OperationalError:
+diff --git a/Carla/PythonAPI/examples/db_store/trial_events.py b/Carla/PythonAPI/examples/db_store/trial_events.py
+new file mode 100644
+index 0000000..3365934
+--- /dev/null
++++ b/Carla/PythonAPI/examples/db_store/trial_events.py
+@@ -0,0 +1,55 @@
++# file: db_store/trial_events.py
++"""Trial events -- timestamped haptic onsets/offsets and speed-limit changes,
++see schema_v3.sql."""
++
++import json
++
++from .conn import connect
++
++
++def replace_trial_events(trial_id: int, events: list, event_types: tuple) -> int:
++    """Replace a trial's events of the given types with `events`.
++
++    Each event is a dict with event_type, timestamp_ms and optionally phase
++    and details (a dict, stored as JSON). Replacing rather than appending
++    keeps this safe to call again for the same trial (e.g. a re-linked CSV).
++    """
++    with connect() as conn:
++        if event_types:
++            conn.execute(
++                f"DELETE FROM trial_events WHERE trial_id = ? "
++                f"AND event_type IN ({', '.join('?' for _ in event_types)})",
++                (trial_id, *event_types),
++            )
++        conn.executemany(
++            "INSERT INTO trial_events (trial_id, event_type, phase, timestamp_ms, details_json) "
++            "VALUES (?, ?, ?, ?, ?)",
++            [
++                (
++                    trial_id, event["event_type"], event.get("phase"), event.get("timestamp_ms"),
++                    json.dumps(event["details"]) if event.get("details") is not None else None,
++                )
++                for event in events
++            ],
++        )
++        conn.commit()
++    return len(events)
++
++
++def get_trial_events(trial_id: int) -> list:
++    with connect() as conn:
++        rows = conn.execute(
++            "SELECT event_id, event_type, phase, timestamp_ms, details_json FROM trial_events "
++            "WHERE trial_id = ? ORDER BY timestamp_ms, event_id",
++            (trial_id,),
++        ).fetchall()
++    return [
++        {
++            "event_id": row["event_id"],
++            "event_type": row["event_type"],
++            "phase": row["phase"],
++            "timestamp_ms": row["timestamp_ms"],
++            "details": json.loads(row["details_json"]) if row["details_json"] else None,
++        }
++        for row in rows
++    ]
+diff --git a/Carla/PythonAPI/examples/db_store/trials.py b/Carla/PythonAPI/examples/db_store/trials.py
+index 1bdeda7..c06e675 100644
+--- a/Carla/PythonAPI/examples/db_store/trials.py
++++ b/Carla/PythonAPI/examples/db_store/trials.py
+@@ -172,7 +172,9 @@ def _trial_row_to_dict(conn: sqlite3.Connection, trial_row, at_row, scenario_row
+         "id": trial_row["trial_id"],
+         "trial_id": trial_row["trial_id"],
+         "session_id": trial_row["session_id"],
+-        "name": f"Trial {at_dict['trial_order']}",
++        "name": f"Trial {at_dict['trial_order']}" + (" (baseline)" if at_dict.get("is_baseline") else ""),
++        "is_baseline": bool(at_dict.get("is_baseline")),
++        "eeg_raw_path": at_dict.get("eeg_raw_path"),
+         "start_time": at_dict["start_time"],
+         "end_time": at_dict["end_time"],
+         "csv_path": at_dict["csv"],
+@@ -249,12 +251,12 @@ def create_trial(session_id: int, name: str = None, metadata: dict = None, activ
+ 
+         ts = now()
+         columns = ["trial_id", "scenario_id", "trial_order", "active_type", "weather"] \
+-            + ALL_ENV_LAYER_COLUMNS + list(ALL_PATTERN_COLUMNS) + ["start_time", "created_at"]
++            + ALL_ENV_LAYER_COLUMNS + list(ALL_PATTERN_COLUMNS) + ["is_baseline", "start_time", "created_at"]
+ 
+         values = [trial_id, scenario_id, trial_order, active_type, active_trials_weather_value(metadata.get("weather"))] \
+             + [env_columns[c] for c in ALL_ENV_LAYER_COLUMNS] \
+             + [pattern_columns[c] for c in ALL_PATTERN_COLUMNS] \
+-            + [ts, ts]
++            + [1 if metadata.get("is_baseline") else 0, ts, ts]
+         placeholders = ", ".join("?" for _ in values)
+         cursor.execute(
+             f"INSERT INTO active_trials ({', '.join(columns)}) VALUES ({placeholders})",
+@@ -288,7 +290,7 @@ def stop_trial(trial_id: int, csv_path: str = None, plot_path: str = None, plot_
+ 
+ def update_trial(trial_id: int, **fields) -> bool:
+     at_column_map = {"csv_path": "csv"}
+-    at_allowed = {"recording_path", "notes", "csv_path", "plot_path", "plot_json_path"}
++    at_allowed = {"recording_path", "notes", "csv_path", "plot_path", "plot_json_path", "eeg_raw_path"}
+ 
+     updated = False
+     with connect() as conn:
+diff --git a/Carla/PythonAPI/examples/eeg_service/__init__.py b/Carla/PythonAPI/examples/eeg_service/__init__.py
+index ce723b0..6b290fa 100644
+--- a/Carla/PythonAPI/examples/eeg_service/__init__.py
++++ b/Carla/PythonAPI/examples/eeg_service/__init__.py
+@@ -19,6 +19,7 @@ message protocol handled in protocol.py. Module map:
+ - mock_data.py  — synthetic readings for --mock mode.
+ - board.py      — real-hardware reading via BrainFlow + band-power computation.
+ - streaming.py  — start/stop streaming and the broadcast loop.
++- raw_recorder.py — per-trial raw-sample recording (gzipped CSV).
+ - protocol.py   — per-connection lifecycle and command dispatch.
+ - cli.py        — argument parsing and the server's main() entry point.
+ 
+diff --git a/Carla/PythonAPI/examples/eeg_service/board.py b/Carla/PythonAPI/examples/eeg_service/board.py
+index f9c7edc..8904fd9 100644
+--- a/Carla/PythonAPI/examples/eeg_service/board.py
++++ b/Carla/PythonAPI/examples/eeg_service/board.py
+@@ -8,9 +8,14 @@ import numpy as np
+ from eeg_quality import compute_channel_metrics, quality_to_score
+ 
+ from .deps import BoardIds, BoardShim, DataFilter, WINDOW
++from .raw_recorder import record_raw
+ from .state import state
+ 
+ 
++# numpy 2 renamed trapz to trapezoid, and later releases drop the old name.
++_trapezoid = getattr(np, "trapezoid", None) or np.trapz
++
++
+ def parse_quality_channels(arg: str, fallback):
+     """Parse comma-separated board channel indexes for signal-quality checks."""
+     if not arg.strip():
+@@ -47,7 +52,7 @@ def compute_bandpowers_uV2(avg_signal_uV: np.ndarray, fs: int):
+         idx = np.logical_and(freqs >= f0, freqs <= f1)
+         if not np.any(idx):
+             return 0.0
+-        val = float(np.trapz(psd[idx], freqs[idx]))
++        val = float(_trapezoid(psd[idx], freqs[idx]))
+         if not np.isfinite(val):
+             return 0.0
+         return val
+@@ -86,7 +91,16 @@ async def read_from_board():
+     n_win = max(8, int(round(state.window_sec * fs)))
+ 
+     data = state.board.get_current_board_data(n_win)
+-    if data is None or not hasattr(data, "ndim") or data.ndim < 2 or data.shape[1] < int(0.8 * n_win):
++    if data is None or not hasattr(data, "ndim") or data.ndim < 2:
++        return None
++
++    # Raw samples go to the per-trial recording (if one is active) before the
++    # "enough data for a band-power estimate?" check below, so a short window
++    # still gets saved.
++    if data.shape[1] > 0:
++        record_raw(data[timestamp_ch, :], data[eeg_ch, :])
++
++    if data.shape[1] < int(0.8 * n_win):
+         return None
+ 
+     raw_eeg = data[eeg_ch, :]
+diff --git a/Carla/PythonAPI/examples/eeg_service/protocol.py b/Carla/PythonAPI/examples/eeg_service/protocol.py
+index 761180c..e3c844a 100644
+--- a/Carla/PythonAPI/examples/eeg_service/protocol.py
++++ b/Carla/PythonAPI/examples/eeg_service/protocol.py
+@@ -3,11 +3,33 @@
+ 
+ import json
+ 
+-from .deps import websockets
++from .deps import BoardIds, BoardShim, websockets
++from .raw_recorder import start_raw_recording, stop_raw_recording
+ from .state import state
+ from .streaming import start_streaming, stop_streaming
+ 
+ 
++def _raw_channel_names():
++    """Column names for the raw recording: the board's real EEG channel
++    indexes on hardware, ch1..ch4 in --mock."""
++    if state.use_mock or BoardShim is None:
++        return None
++    try:
++        eeg_channels = BoardShim.get_eeg_channels(BoardIds.GANGLION_BOARD.value)
++        return [f"ch{index}_uV" for index in eeg_channels]
++    except Exception:
++        return None
++
++
++def _apply_raw_context(raw_path):
++    """Start a raw recording when a trial becomes live with a raw_path, and
++    stop it when the context is cleared or moves to another file."""
++    if state.trial_id is None or not raw_path:
++        stop_raw_recording()
++    else:
++        start_raw_recording(raw_path, _raw_channel_names())
++
++
+ async def handle_message(websocket, message: str):
+     """Handle incoming WebSocket messages from clients."""
+     try:
+@@ -26,10 +48,12 @@ async def handle_message(websocket, message: str):
+             state.session_id = data.get("session_id")
+             state.trial_id = data.get("trial_id")
+             state.phase = data.get("phase")
++            _apply_raw_context(data.get("raw_path"))
+             await websocket.send(json.dumps({
+                 "type": "response",
+                 "command": "set_context",
+                 "success": True,
++                "raw_recording": state.raw_recorder.path if state.raw_recorder else None,
+                 "session_id": state.session_id,
+                 "trial_id": state.trial_id,
+                 "phase": state.phase,
+diff --git a/Carla/PythonAPI/examples/eeg_service/raw_recorder.py b/Carla/PythonAPI/examples/eeg_service/raw_recorder.py
+new file mode 100644
+index 0000000..2714b2d
+--- /dev/null
++++ b/Carla/PythonAPI/examples/eeg_service/raw_recorder.py
+@@ -0,0 +1,151 @@
++# file: eeg_service/raw_recorder.py
++"""Per-trial raw EEG recording.
++
++The band powers this server broadcasts are already averaged over a window,
++so artifacts can't be removed from them afterwards. This writes the
++underlying samples (every channel, at the board's sampling rate) to one
++gzipped CSV per trial, so they can be re-filtered and cleaned later.
++
++File layout: a header row, then one row per sample --
++`timestamp` (Unix seconds, from the board's own timestamp channel) followed
++by one column of microvolts per EEG channel. Read it with
++`pandas.read_csv(path)`.
++
++Recording starts when carla_server.py sends `set_context` with a trial id
++and a `raw_path`, and stops when the context is cleared (see protocol.py).
++The streaming loop feeds it on every tick: the board's ring buffer is only
++peeked at (never drained), so each tick re-reads an overlapping window and
++only samples newer than the last one written are appended.
++"""
++
++import gzip
++import os
++import time
++
++import numpy as np
++
++from .state import state
++
++MOCK_SAMPLING_RATE = 200  # Hz -- the Ganglion's rate
++MOCK_CHANNELS = 4
++_FLUSH_INTERVAL_SEC = 5.0
++
++
++class RawRecorder:
++    def __init__(self, path: str, channel_names: list):
++        self.path = path
++        self.channel_names = list(channel_names)
++        self.last_ts = None  # timestamp of the newest sample written (or skipped) so far
++        self.samples_written = 0
++        self._last_flush = time.time()
++        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
++        is_new = not os.path.exists(path) or os.path.getsize(path) == 0
++        # Append mode: a reconnect mid-trial reopens the same file and adds a
++        # second gzip member, which gzip/pandas read back as one stream.
++        self._file = gzip.open(path, "at", encoding="utf-8", newline="")
++        if is_new:
++            self._file.write(",".join(["timestamp", *self.channel_names]) + "\n")
++
++    def write(self, timestamps, samples) -> int:
++        """Append the samples newer than anything already written.
++
++        timestamps: 1D array, ascending. samples: 2D array, shape
++        (channels, len(timestamps)). Returns the number of rows appended.
++        """
++        timestamps = np.asarray(timestamps, dtype=float)
++        samples = np.asarray(samples, dtype=float)
++        if timestamps.size == 0:
++            return 0
++        if self.last_ts is None:
++            # First window after recording started is all pre-trial data.
++            self.last_ts = float(timestamps[-1])
++            return 0
++        fresh = timestamps > self.last_ts
++        count = int(np.count_nonzero(fresh))
++        if count == 0:
++            return 0
++        if count == timestamps.size and timestamps.size > 1:
++            # Nothing in this window overlaps what was already written. If
++            # the jump from the last written sample is much more than one
++            # sample period, samples in between were never seen.
++            gap = float(timestamps[0]) - self.last_ts
++            period = float(np.median(np.diff(timestamps)))
++            if period > 0 and gap > 3 * period:
++                print(f"[raw] Warning: gap of {gap:.2f}s in raw EEG recording {self.path}")
++        fresh_ts = timestamps[fresh]
++        fresh_samples = samples[:, fresh]
++        lines = [
++            f"{fresh_ts[i]:.4f}," + ",".join(f"{value:.3f}" for value in fresh_samples[:, i])
++            for i in range(count)
++        ]
++        self._file.write("\n".join(lines) + "\n")
++        self.last_ts = float(fresh_ts[-1])
++        self.samples_written += count
++        now = time.time()
++        if now - self._last_flush >= _FLUSH_INTERVAL_SEC:
++            self._file.flush()
++            self._last_flush = now
++        return count
++
++    def close(self):
++        try:
++            self._file.close()
++        except Exception as e:
++            print(f"[raw] Error closing raw EEG recording {self.path}: {e}")
++
++
++def start_raw_recording(path: str, channel_names: list = None):
++    """Begin (or continue, if `path` is already being written) a raw recording."""
++    if state.raw_recorder is not None:
++        if state.raw_recorder.path == path:
++            return
++        stop_raw_recording()
++    if channel_names is None:
++        channel_names = [f"ch{i + 1}_uV" for i in range(MOCK_CHANNELS)]
++    try:
++        state.raw_recorder = RawRecorder(path, channel_names)
++        print(f"[raw] Recording raw EEG to {path}")
++    except Exception as e:
++        print(f"[raw] Could not start raw EEG recording at {path}: {e}")
++        state.raw_recorder = None
++
++
++def stop_raw_recording():
++    recorder = state.raw_recorder
++    if recorder is None:
++        return
++    state.raw_recorder = None
++    recorder.close()
++    print(f"[raw] Saved {recorder.samples_written} raw EEG samples to {recorder.path}")
++
++
++def record_raw(timestamps, samples):
++    """Feed one window of board data to the active recording, if any. Never
++    raises -- a raw-recording problem must not interrupt the live stream."""
++    recorder = state.raw_recorder
++    if recorder is None:
++        return
++    try:
++        recorder.write(timestamps, samples)
++    except Exception as e:
++        print(f"[raw] Error writing raw EEG samples: {e}")
++
++
++def record_mock_raw():
++    """--mock stand-in for record_raw: synthesize the samples that would have
++    arrived since the last tick, so the raw-recording path (and the file it
++    produces) can be exercised with no hardware."""
++    recorder = state.raw_recorder
++    if recorder is None:
++        return
++    now = time.time()
++    if recorder.last_ts is None:
++        recorder.last_ts = now
++        return
++    count = int((now - recorder.last_ts) * MOCK_SAMPLING_RATE)
++    if count <= 0:
++        return
++    timestamps = recorder.last_ts + (np.arange(1, count + 1) / MOCK_SAMPLING_RATE)
++    alpha = 20.0 * np.sin(2 * np.pi * 10.0 * timestamps)
++    samples = alpha[np.newaxis, :] + np.random.normal(0.0, 8.0, size=(MOCK_CHANNELS, count))
++    record_raw(timestamps, samples)
+diff --git a/Carla/PythonAPI/examples/eeg_service/state.py b/Carla/PythonAPI/examples/eeg_service/state.py
+index 8198f15..cb81165 100644
+--- a/Carla/PythonAPI/examples/eeg_service/state.py
++++ b/Carla/PythonAPI/examples/eeg_service/state.py
+@@ -19,6 +19,7 @@ class EEGServerState:
+         self.window_sec = 2.0
+         self.quality_channels_arg = ""
+         self.mock_channel_state: Optional[list] = None  # lazy-init 4x MockChannelState for --mock
++        self.raw_recorder = None  # active RawRecorder while a trial is being recorded, see raw_recorder.py
+ 
+ 
+ state = EEGServerState()
+diff --git a/Carla/PythonAPI/examples/eeg_service/streaming.py b/Carla/PythonAPI/examples/eeg_service/streaming.py
+index 04bf4a2..c1f0bd6 100644
+--- a/Carla/PythonAPI/examples/eeg_service/streaming.py
++++ b/Carla/PythonAPI/examples/eeg_service/streaming.py
+@@ -7,6 +7,7 @@ import json
+ from .board import read_from_board
+ from .deps import BoardIds, BrainFlowInputParams, BoardShim, BRAINFLOW_AVAILABLE, websockets
+ from .mock_data import generate_mock_reading
++from .raw_recorder import record_mock_raw, stop_raw_recording
+ from .state import state
+ 
+ 
+@@ -43,6 +44,7 @@ async def streaming_loop():
+         try:
+             if state.use_mock:
+                 reading = generate_mock_reading()
++                record_mock_raw()
+             else:
+                 reading = await read_from_board()
+ 
+@@ -90,6 +92,7 @@ async def start_streaming():
+ async def stop_streaming():
+     """Stop the EEG streaming."""
+     state.is_streaming = False
++    stop_raw_recording()
+ 
+     if state.board:
+         try:
+diff --git a/Carla/PythonAPI/examples/schema_v3.sql b/Carla/PythonAPI/examples/schema_v3.sql
+index df90786..d0db942 100644
+--- a/Carla/PythonAPI/examples/schema_v3.sql
++++ b/Carla/PythonAPI/examples/schema_v3.sql
+@@ -129,16 +129,26 @@ CREATE TABLE responses (
+     FOREIGN KEY (trial_id) REFERENCES passive_trials(trial_id) ON DELETE CASCADE
+ );
+ 
++-- BEGIN trial_events
++-- Timestamped things that happened during a trial. For active (driving)
++-- trials these are derived from the drive-log CSV once the trial ends:
++--   haptic_onset / haptic_offset   phase = which haptic (a speed zone such as
++--                                  'attentive_plus', or 'left_alert' /
++--                                  'right_alert'); details_json.duration_ms
++--   speed_limit_change             details_json = {"from": mph, "to": mph}
++-- timestamp_ms is wall-clock epoch milliseconds -- the same clock as
++-- brainwave_readings.timestamp_ms, so the two join directly.
+ CREATE TABLE trial_events (
+     event_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+     trial_id      INTEGER NOT NULL,
+     event_type    TEXT NOT NULL,
+-    phase         TEXT CHECK (phase IN ('baseline', 'stimulation')),
++    phase         TEXT,
+     timestamp_ms  INTEGER,
+     details_json  TEXT,
+     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+     FOREIGN KEY (trial_id) REFERENCES trials(trial_id) ON DELETE CASCADE
+ );
++-- END trial_events
+ 
+ -- ---------------------------------------------------------------------------
+ -- ACTIVE TESTING
+@@ -223,6 +233,8 @@ CREATE TABLE active_trials (
+     plot_path         TEXT,
+     plot_json_path    TEXT,
+     recording_path    TEXT,
++    eeg_raw_path      TEXT,                                               -- raw EEG samples for this trial (gzipped CSV), see eeg_service/raw_recorder.py
++    is_baseline       INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)), -- 1 = baseline drive (haptics off)
+     start_time        DATETIME,
+     end_time          DATETIME,
+     created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+@@ -253,12 +265,50 @@ CREATE TABLE active_trials (
+ -- EEG
+ -- ---------------------------------------------------------------------------
+ 
++-- BEGIN brainwave_readings
++-- One row per EEG reading (band powers computed by eeg_server.py, ~10/s).
++-- Rows are written while the trial is running with phase = 'unlabeled', then
++-- labeled from the drive-log CSV once the trial ends. A band value that was
++-- missing or not a finite number is stored as NULL (never 0.0) and the row
++-- is flagged exclude = 1. Analysts can flag more rows with exclude /
++-- exclude_reason instead of deleting them.
++CREATE TABLE brainwave_readings (
++    reading_id      INTEGER PRIMARY KEY AUTOINCREMENT,
++    trial_id        INTEGER NOT NULL,
++    timestamp_ms    INTEGER NOT NULL,
++    phase           TEXT NOT NULL DEFAULT 'unlabeled' CHECK (phase IN (
++                        'unlabeled', 'baseline', 'stimulation', 'none',
++                        'disruptive_minus', 'attentive_minus', 'neutral',
++                        'attentive_plus', 'disruptive_plus',
++                        'left_alert', 'right_alert', 'left_alert+right_alert'
++                    )),
++    signal_quality  INTEGER,
++    delta_abs       REAL,
++    theta_abs       REAL,
++    alpha_abs       REAL,
++    beta_abs        REAL,
++    gamma_abs       REAL,
++    delta_rel       REAL,
++    theta_rel       REAL,
++    alpha_rel       REAL,
++    beta_rel        REAL,
++    gamma_rel       REAL,
++    exclude         INTEGER NOT NULL DEFAULT 0 CHECK (exclude IN (0, 1)),
++    exclude_reason  TEXT,
++    FOREIGN KEY (trial_id) REFERENCES trials(trial_id) ON DELETE CASCADE
++);
++
++CREATE INDEX idx_readings_trial_time ON brainwave_readings(trial_id, timestamp_ms);
++-- END brainwave_readings
++
++-- Superseded by brainwave_readings. Kept so trials recorded before the
++-- change (one JSON blob per trial) can still be read; nothing writes it now.
+ CREATE TABLE brainwave_epochs (
+     epoch_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+     trial_id        INTEGER NOT NULL UNIQUE,
+     sample_count    INTEGER NOT NULL,
+     timestamps_ms   TEXT NOT NULL CHECK (json_valid(timestamps_ms)),   -- JSON array[int]
+-    phase           TEXT NOT NULL CHECK (json_valid(phase)),            -- JSON array[str], each 'baseline'|'stimulation'
++    phase           TEXT NOT NULL CHECK (json_valid(phase)),            -- JSON array[str], one haptic-zone label per reading
+     signal_quality  TEXT CHECK (signal_quality IS NULL OR json_valid(signal_quality)), -- JSON array[int|null]
+     bands           TEXT NOT NULL CHECK (json_valid(bands)),            -- JSON object of 10 band arrays
+     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+diff --git a/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+new file mode 100644
+index 0000000..8744f53
+--- /dev/null
++++ b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+@@ -0,0 +1,464 @@
++# file: tests/test_eeg_readings_events.py
++"""Per-reading EEG storage, trial events, baseline drives and raw recording.
++
++Covers db_store.eeg_readings / db_store.trial_events against a real temp
++SQLite file, carla_backend.drive_events' CSV -> events derivation,
++carla_backend.eeg's buffer/flush/label path, and eeg_service.raw_recorder.
++No hardware, CARLA or network needed.
++"""
++
++import gzip
++import sqlite3
++from datetime import datetime, timedelta
++
++import numpy as np
++import pytest
++
++import db_store
++from carla_backend import drive_events, eeg as backend_eeg, state as backend_state
++from eeg_service import protocol, raw_recorder
++from eeg_service.state import EEGServerState
++
++BANDS = ("delta", "theta", "alpha", "beta", "gamma")
++
++
++def _reading(timestamp_ms, **overrides):
++    reading = {"timestamp_ms": timestamp_ms, "signal_quality": 100}
++    for band in BANDS:
++        reading[f"{band}_abs"] = 2.0
++        reading[f"{band}_rel"] = 0.2
++    reading.update(overrides)
++    return reading
++
++
++@pytest.fixture
++def session_id(temp_db):
++    participant = db_store.resolve_participant_from_name(
++        "Test Driver", "1990-01-01", age=30, gender="Female", handedness="Right",
++    )
++    return db_store.create_session(participant["participant_id"], "2026-12-08")
++
++
++@pytest.fixture
++def trial_id(session_id):
++    return db_store.create_trial(session_id=session_id)
++
++
++CSV_HEADER = (
++    "timestamp,elapsed_seconds,vehicle_speed_kmh,speed_limit_kmh,"
++    "disruptive_minus_haptic,attentive_minus_haptic,neutral_haptic,"
++    "attentive_plus_haptic,disruptive_plus_haptic,left_alert,right_alert\n"
++)
++T0 = datetime(2026, 12, 8, 10, 0, 0)
++
++
++def _ms(seconds):
++    return int((T0 + timedelta(seconds=seconds)).timestamp() * 1000)
++
++
++def _write_csv(path, rows):
++    """rows: (seconds, speed_limit, zone-or-None, left, right)."""
++    zones = ["disruptive_minus", "attentive_minus", "neutral", "attentive_plus", "disruptive_plus"]
++    lines = [CSV_HEADER]
++    for seconds, limit, zone, left, right in rows:
++        volumes = ["1.0000" if zone == z else "0.0000" for z in zones]
++        ts = (T0 + timedelta(seconds=seconds)).isoformat()
++        lines.append(f"{ts},{seconds},30.00,{limit:.2f},{','.join(volumes)},{left},{right}\n")
++    path.write_text("".join(lines), encoding="utf-8")
++    return str(path)
++
++
++@pytest.fixture
++def drive_csv(tmp_path):
++    return _write_csv(tmp_path / "drive.csv", [
++        (0, 25, None, 0, 0),
++        (1, 25, "neutral", 0, 0),
++        (2, 25, "neutral", 1, 0),          # left alert on top of the neutral zone
++        (3, 25, "neutral", 0, 0),
++        (4, 35, "attentive_plus", 0, 0),   # speed limit changes, zone switches
++        (5, 35, None, 0, 0),
++    ])
++
++
++# ---------------------------------------------------------------------------
++# db_store.eeg_readings
++# ---------------------------------------------------------------------------
++
++def test_readings_round_trip(trial_id):
++    written = db_store.insert_brainwave_readings(trial_id, [_reading(1000), _reading(1100, signal_quality=70)])
++    assert written == 2
++
++    data = db_store.get_brainwave_readings(trial_id)
++    assert data["sample_count"] == 2
++    assert data["timestamps_ms"] == [1000, 1100]
++    assert data["phase"] == ["unlabeled", "unlabeled"]
++    assert data["signal_quality"] == [100, 70]
++    assert data["exclude"] == [0, 0]
++    assert data["bands"]["alpha_rel"] == [0.2, 0.2]
++    assert set(data["bands"]) == {f"{b}_{k}" for b in BANDS for k in ("abs", "rel")}
++
++
++def test_readings_append_across_calls(trial_id):
++    db_store.insert_brainwave_readings(trial_id, [_reading(1000)])
++    db_store.insert_brainwave_readings(trial_id, [_reading(1100)])
++    assert db_store.get_brainwave_readings(trial_id)["sample_count"] == 2
++
++
++@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), "not a number"])
++def test_invalid_band_value_is_null_and_flagged_not_zero(trial_id, bad):
++    db_store.insert_brainwave_readings(trial_id, [_reading(1000), _reading(1100, alpha_abs=bad)])
++
++    data = db_store.get_brainwave_readings(trial_id)
++    assert data["sample_count"] == 2            # the good reading is unaffected
++    assert data["bands"]["alpha_abs"] == [2.0, None]
++    assert data["exclude"] == [0, 1]
++
++
++def test_missing_band_key_is_null_and_flagged(trial_id):
++    reading = _reading(1000)
++    del reading["gamma_rel"]
++    db_store.insert_brainwave_readings(trial_id, [reading])
++
++    data = db_store.get_brainwave_readings(trial_id)
++    assert data["bands"]["gamma_rel"] == [None]
++    assert data["exclude"] == [1]
++
++
++def test_reading_without_timestamp_is_dropped(trial_id):
++    assert db_store.insert_brainwave_readings(trial_id, [_reading(None), _reading(1000)]) == 1
++
++
++def test_get_readings_missing_returns_none(temp_db):
++    assert db_store.get_brainwave_readings(999999) is None
++
++
++def test_set_reading_phases(trial_id):
++    db_store.insert_brainwave_readings(trial_id, [_reading(1000), _reading(1100)])
++    (first_id, _), (second_id, _) = db_store.get_reading_timestamps(trial_id)
++    db_store.set_reading_phases([(first_id, "neutral"), (second_id, "left_alert")])
++    assert db_store.get_brainwave_readings(trial_id)["phase"] == ["neutral", "left_alert"]
++
++
++def test_unknown_phase_is_rejected(trial_id):
++    db_store.insert_brainwave_readings(trial_id, [_reading(1000)])
++    (reading_id, _), = db_store.get_reading_timestamps(trial_id)
++    with pytest.raises(sqlite3.IntegrityError):
++        db_store.set_reading_phases([(reading_id, "made_up_phase")])
++
++
++def test_exclude_and_restore_a_time_range(trial_id):
++    db_store.insert_brainwave_readings(
++        trial_id, [_reading(1000), _reading(1100), _reading(1200, beta_abs=None), _reading(1300)],
++    )
++    assert db_store.set_readings_excluded(trial_id, 1100, 1200, reason="movement artifact") == 1
++    assert db_store.get_brainwave_readings(trial_id)["exclude"] == [0, 1, 1, 0]
++
++    # Restoring the range leaves the invalid-value row flagged.
++    db_store.set_readings_excluded(trial_id, 1000, 1300, exclude=False)
++    assert db_store.get_brainwave_readings(trial_id)["exclude"] == [0, 0, 1, 0]
++
++
++def test_deleting_a_trial_removes_its_readings_and_events(trial_id):
++    db_store.insert_brainwave_readings(trial_id, [_reading(1000)])
++    db_store.replace_trial_events(
++        trial_id, [{"event_type": "haptic_onset", "phase": "neutral", "timestamp_ms": 1000}], ("haptic_onset",),
++    )
++    db_store.delete_trial(trial_id)
++    assert db_store.get_brainwave_readings(trial_id) is None
++    assert db_store.get_trial_events(trial_id) == []
++
++
++# ---------------------------------------------------------------------------
++# db_store.trial_events
++# ---------------------------------------------------------------------------
++
++def test_trial_events_round_trip_and_replace(trial_id):
++    types = ("haptic_onset", "haptic_offset")
++    db_store.replace_trial_events(trial_id, [
++        {"event_type": "haptic_onset", "phase": "left_alert", "timestamp_ms": 2000, "details": {"duration_ms": 500}},
++        {"event_type": "haptic_offset", "phase": "left_alert", "timestamp_ms": 2500, "details": {"duration_ms": 500}},
++    ], types)
++    events = db_store.get_trial_events(trial_id)
++    assert [(e["event_type"], e["phase"], e["timestamp_ms"]) for e in events] == [
++        ("haptic_onset", "left_alert", 2000), ("haptic_offset", "left_alert", 2500),
++    ]
++    assert events[0]["details"] == {"duration_ms": 500}
++
++    # Replacing again must not duplicate.
++    db_store.replace_trial_events(
++        trial_id, [{"event_type": "haptic_onset", "phase": "neutral", "timestamp_ms": 9000}], types,
++    )
++    assert [e["phase"] for e in db_store.get_trial_events(trial_id)] == ["neutral"]
++
++
++# ---------------------------------------------------------------------------
++# Baseline trials
++# ---------------------------------------------------------------------------
++
++def test_baseline_trial_is_flagged_and_named(session_id):
++    normal = db_store.get_trial(db_store.create_trial(session_id=session_id))
++    baseline = db_store.get_trial(db_store.create_trial(session_id=session_id, metadata={"is_baseline": True}))
++    assert normal["is_baseline"] is False
++    assert baseline["is_baseline"] is True
++    assert baseline["name"].endswith("(baseline)")
++
++
++def test_old_database_is_upgraded_in_place(tmp_path, monkeypatch):
++    """A database created before this change (old trial_events CHECK, no
++    brainwave_readings, no is_baseline/eeg_raw_path) gains them on init_db."""
++    import db_store.conn as conn_mod
++
++    schema = conn_mod.SCHEMA_PATH.read_text(encoding="utf-8")
++    start = schema.index("-- BEGIN brainwave_readings")
++    old_schema = schema[:start] + schema[schema.index("-- END brainwave_readings", start):]
++    old_schema = old_schema.replace("    phase         TEXT,\n", "    phase         TEXT CHECK (phase IN ('baseline', 'stimulation')),\n")
++    old_schema = "\n".join(
++        line for line in old_schema.splitlines()
++        if not line.lstrip().startswith(("eeg_raw_path", "is_baseline"))
++    )
++    db_path = tmp_path / "old.db"
++    conn = sqlite3.connect(db_path)
++    conn.executescript(old_schema)
++    conn.close()
++
++    monkeypatch.setattr(conn_mod, "DB_PATH", db_path)
++    db_store.init_db()
++
++    participant = db_store.resolve_participant_from_name(
++        "Old Db", "1990-01-01", age=30, gender="Female", handedness="Right",
++    )
++    session = db_store.create_session(participant["participant_id"], "2026-12-08")
++    trial = db_store.create_trial(session_id=session, metadata={"is_baseline": True})
++    db_store.insert_brainwave_readings(trial, [_reading(1000)])
++    db_store.replace_trial_events(
++        trial, [{"event_type": "haptic_onset", "phase": "attentive_plus", "timestamp_ms": 1000}], ("haptic_onset",),
++    )
++    assert db_store.get_trial(trial)["is_baseline"] is True
++    assert db_store.get_brainwave_readings(trial)["sample_count"] == 1
++
++
++# ---------------------------------------------------------------------------
++# carla_backend.drive_events
++# ---------------------------------------------------------------------------
++
++def test_build_csv_events(drive_csv):
++    events = drive_events.build_csv_events(drive_csv)
++    summary = [(e["event_type"], e["phase"], e["timestamp_ms"]) for e in events]
++
++    assert ("haptic_onset", "neutral", _ms(1)) in summary
++    assert ("haptic_offset", "neutral", _ms(4)) in summary
++    assert ("haptic_onset", "left_alert", _ms(2)) in summary
++    assert ("haptic_offset", "left_alert", _ms(3)) in summary
++    assert ("haptic_onset", "attentive_plus", _ms(4)) in summary
++    assert ("haptic_offset", "attentive_plus", _ms(5)) in summary
++    assert ("speed_limit_change", None, _ms(4)) in summary
++    assert len(events) == 7
++
++    # The neutral zone stayed on under the lane alert -- one segment, not two.
++    assert [e for e in summary if e[1] == "neutral" and e[0] == "haptic_onset"] == [
++        ("haptic_onset", "neutral", _ms(1)),
++    ]
++    by_key = {(e["event_type"], e["phase"]): e for e in events}
++    assert by_key[("haptic_onset", "neutral")]["details"] == {"duration_ms": 3000}
++    assert by_key[("haptic_offset", "left_alert")]["details"] == {"duration_ms": 1000}
++    assert by_key[("speed_limit_change", None)]["details"] == {"from": 25.0, "to": 35.0}
++    assert [e["timestamp_ms"] for e in events] == sorted(e["timestamp_ms"] for e in events)
++
++
++def test_build_csv_events_closes_segments_open_at_end_of_log(tmp_path):
++    path = _write_csv(tmp_path / "open.csv", [(0, 25, "neutral", 0, 0), (1, 25, "neutral", 0, 0)])
++    events = drive_events.build_csv_events(path)
++    assert [(e["event_type"], e["timestamp_ms"]) for e in events] == [
++        ("haptic_onset", _ms(0)), ("haptic_offset", _ms(1)),
++    ]
++
++
++def test_build_csv_events_without_haptics_keeps_only_speed_limit(drive_csv):
++    events = drive_events.build_csv_events(drive_csv, include_haptics=False)
++    assert [e["event_type"] for e in events] == ["speed_limit_change"]
++
++
++def test_build_csv_events_missing_file_returns_empty(tmp_path):
++    assert drive_events.build_csv_events(str(tmp_path / "nope.csv")) == []
++
++
++# ---------------------------------------------------------------------------
++# carla_backend.eeg -- buffer, flush, label
++# ---------------------------------------------------------------------------
++
++@pytest.fixture
++def live_trial(trial_id, monkeypatch, tmp_path):
++    """Make `trial_id` the live EEG trial, with no real eeg_server.py."""
++    monkeypatch.setattr(backend_eeg, "EEG_RAW_DIR", tmp_path / "eeg_raw")
++    monkeypatch.setattr(backend_eeg, "eeg_send", lambda cmd: None)
++    monkeypatch.setattr(backend_eeg, "broadcast", lambda *args, **kwargs: None)
++    monkeypatch.setattr(backend_state, "_eeg_readings_by_trial", {})
++    monkeypatch.setattr(backend_state, "_eeg_raw_path_by_trial", {})
++    monkeypatch.setattr(backend_state, "_eeg_current_trial", None)
++    monkeypatch.setattr(backend_state, "_eeg_current_session", None)
++    backend_eeg.begin_trial_eeg(trial_id, session_id=1)
++    return trial_id
++
++
++def _feed(timestamps):
++    for ts in timestamps:
++        backend_eeg._handle_eeg_message({"type": "reading", "data": _reading(ts)})
++
++
++def test_readings_reach_the_database_while_the_trial_is_running(live_trial):
++    _feed(_ms(0) + i * 100 for i in range(backend_eeg.EEG_FLUSH_EVERY + 3))
++
++    # One full batch is already saved; the remainder is still buffered.
++    saved = db_store.get_brainwave_readings(live_trial)
++    assert saved["sample_count"] == backend_eeg.EEG_FLUSH_EVERY
++    assert set(saved["phase"]) == {"unlabeled"}
++
++    backend_eeg.end_trial_eeg(live_trial)
++    assert db_store.get_brainwave_readings(live_trial)["sample_count"] == backend_eeg.EEG_FLUSH_EVERY + 3
++    assert backend_state._eeg_current_trial is None
++
++
++def test_readings_are_ignored_when_no_trial_is_live(live_trial):
++    backend_eeg.end_trial_eeg(live_trial)
++    _feed([_ms(0)])
++    assert db_store.get_brainwave_readings(live_trial) is None
++
++
++def test_failed_save_keeps_readings_for_retry(live_trial, monkeypatch):
++    real_insert = backend_eeg.db.insert_brainwave_readings
++
++    def boom(*args, **kwargs):
++        raise sqlite3.OperationalError("database is locked")
++
++    monkeypatch.setattr(backend_eeg.db, "insert_brainwave_readings", boom)
++    _feed(_ms(0) + i * 100 for i in range(backend_eeg.EEG_FLUSH_EVERY))
++    assert db_store.get_brainwave_readings(live_trial) is None
++
++    monkeypatch.setattr(backend_eeg.db, "insert_brainwave_readings", real_insert)
++    backend_eeg.flush_trial_readings(live_trial)
++    assert db_store.get_brainwave_readings(live_trial)["sample_count"] == backend_eeg.EEG_FLUSH_EVERY
++
++
++def test_link_trial_eeg_labels_readings_and_saves_events(live_trial, drive_csv):
++    _feed([_ms(0.1), _ms(1.1), _ms(2.1), _ms(4.1)])
++    backend_eeg.end_trial_eeg(live_trial)
++    backend_eeg.link_trial_eeg(live_trial, drive_csv)
++
++    assert db_store.get_brainwave_readings(live_trial)["phase"] == [
++        "none", "neutral", "left_alert", "attentive_plus",
++    ]
++    events = db_store.get_trial_events(live_trial)
++    assert len(events) == 7
++
++    # Linking the same CSV again must not duplicate events.
++    backend_eeg.link_trial_eeg(live_trial, drive_csv)
++    assert len(db_store.get_trial_events(live_trial)) == 7
++
++
++def test_link_baseline_trial_labels_everything_baseline(session_id, drive_csv, monkeypatch):
++    monkeypatch.setattr(backend_state, "_eeg_readings_by_trial", {})
++    trial = db_store.create_trial(session_id=session_id, metadata={"is_baseline": True})
++    db_store.insert_brainwave_readings(trial, [_reading(_ms(1.1)), _reading(_ms(2.1))])
++
++    backend_eeg.link_trial_eeg(trial, drive_csv)
++
++    assert db_store.get_brainwave_readings(trial)["phase"] == ["baseline", "baseline"]
++    assert [e["event_type"] for e in db_store.get_trial_events(trial)] == ["speed_limit_change"]
++
++
++def test_raw_path_is_recorded_only_if_the_file_exists(live_trial):
++    raw_path = backend_state._eeg_raw_path_by_trial[live_trial]
++    backend_eeg.end_trial_eeg(live_trial)
++    assert db_store.get_trial(live_trial)["eeg_raw_path"] is None  # eeg_server.py never created it
++
++    backend_eeg.begin_trial_eeg(live_trial, session_id=1)
++    raw_path = backend_state._eeg_raw_path_by_trial[live_trial]
++    raw_recorder.RawRecorder(raw_path, ["ch1_uV"]).close()
++    backend_eeg.end_trial_eeg(live_trial)
++    assert db_store.get_trial(live_trial)["eeg_raw_path"] == raw_path
++
++
++# ---------------------------------------------------------------------------
++# eeg_service.raw_recorder
++# ---------------------------------------------------------------------------
++
++@pytest.fixture
++def eeg_state(monkeypatch):
++    fresh = EEGServerState()
++    monkeypatch.setattr(raw_recorder, "state", fresh)
++    monkeypatch.setattr(protocol, "state", fresh)
++    yield fresh
++    if fresh.raw_recorder is not None:
++        fresh.raw_recorder.close()
++
++
++def _read_raw(path):
++    with gzip.open(path, "rt", encoding="utf-8") as f:
++        lines = f.read().splitlines()
++    return lines[0].split(","), [[float(v) for v in line.split(",")] for line in lines[1:]]
++
++
++def test_raw_recorder_writes_only_new_samples_from_overlapping_windows(tmp_path):
++    path = str(tmp_path / "raw" / "trial.csv.gz")
++    recorder = raw_recorder.RawRecorder(path, ["ch1_uV", "ch2_uV"])
++
++    def window(start, stop):
++        ts = np.arange(start, stop, dtype=float)
++        return ts, np.vstack([ts * 10, ts * 100])
++
++    assert recorder.write(*window(0, 5)) == 0      # first window is pre-trial, only sets the mark
++    assert recorder.write(*window(2, 8)) == 3      # samples 5, 6, 7
++    assert recorder.write(*window(4, 8)) == 0      # nothing new
++    assert recorder.write(*window(6, 10)) == 2     # samples 8, 9
++    recorder.close()
++
++    header, rows = _read_raw(path)
++    assert header == ["timestamp", "ch1_uV", "ch2_uV"]
++    assert [row[0] for row in rows] == [5.0, 6.0, 7.0, 8.0, 9.0]
++    assert rows[0] == [5.0, 50.0, 500.0]
++
++
++def test_raw_recorder_reopening_appends_without_a_second_header(tmp_path):
++    path = str(tmp_path / "trial.csv.gz")
++    for start in (0.0, 10.0):
++        recorder = raw_recorder.RawRecorder(path, ["ch1_uV"])
++        recorder.write([start], [[1.0]])
++        recorder.write([start + 1], [[2.0]])
++        recorder.close()
++
++    header, rows = _read_raw(path)
++    assert header == ["timestamp", "ch1_uV"]
++    assert [row[0] for row in rows] == [1.0, 11.0]
++
++
++def test_set_context_starts_and_stops_the_raw_recording(eeg_state, tmp_path):
++    eeg_state.use_mock = True
++    path = str(tmp_path / "trial.csv.gz")
++
++    eeg_state.trial_id = 7
++    protocol._apply_raw_context(path)
++    assert eeg_state.raw_recorder is not None and eeg_state.raw_recorder.path == path
++
++    protocol._apply_raw_context(path)          # same trial again: keeps the open file
++    assert eeg_state.raw_recorder.path == path
++
++    eeg_state.trial_id = None
++    protocol._apply_raw_context(None)
++    assert eeg_state.raw_recorder is None
++    assert _read_raw(path)[0] == ["timestamp", "ch1_uV", "ch2_uV", "ch3_uV", "ch4_uV"]
++
++
++def test_mock_raw_recording_produces_samples(eeg_state, tmp_path, monkeypatch):
++    path = str(tmp_path / "trial.csv.gz")
++    clock = [1000.0]
++    monkeypatch.setattr(raw_recorder.time, "time", lambda: clock[0])
++
++    raw_recorder.start_raw_recording(path)
++    raw_recorder.record_mock_raw()             # sets the starting mark
++    clock[0] += 0.5
++    raw_recorder.record_mock_raw()
++    raw_recorder.stop_raw_recording()
++
++    _, rows = _read_raw(path)
++    assert len(rows) == int(0.5 * raw_recorder.MOCK_SAMPLING_RATE)
++    assert all(len(row) == 1 + raw_recorder.MOCK_CHANNELS for row in rows)
+diff --git a/Carla/PythonAPI/examples/tutorial.py b/Carla/PythonAPI/examples/tutorial.py
+index e4147df..3ee72b1 100644
+--- a/Carla/PythonAPI/examples/tutorial.py
++++ b/Carla/PythonAPI/examples/tutorial.py
+@@ -709,6 +709,7 @@ def _handoff(client, client_world, world, controller, tutorial_handoff, initial_
+         _post_json("/api/trials", {
+             "session_id": tutorial_handoff.get("session_id"),
+             "active_type": active_type,
++            "baseline": bool(tutorial_handoff.get("baseline")),
+         })
+     except Exception as exc:
+         logging.warning("Tutorial handoff: failed to start trial: %s", exc)
+diff --git a/Carla/PythonAPI/examples/web/js/analyze.js b/Carla/PythonAPI/examples/web/js/analyze.js
+index 6315d1b..168232f 100644
+--- a/Carla/PythonAPI/examples/web/js/analyze.js
++++ b/Carla/PythonAPI/examples/web/js/analyze.js
+@@ -417,7 +417,8 @@ function renderTrialsList() {
+         row.setAttribute('role', 'listitem');
+         row.tabIndex = 0;
+         row.innerHTML = `
+-            <span class="trials-workbench__row-name">${escHtml(trial.name || 'Unnamed Trial')}</span>
++            <span class="trials-workbench__row-name" title="${escHtml(trial.name || 'Unnamed Trial')}">${escHtml((trial.name || 'Unnamed Trial').replace(' (baseline)', ''))}</span>
++            ${trial.is_baseline ? '<span class="trials-workbench__row-badge" title="Baseline drive: haptics off">Baseline</span>' : ''}
+             <span class="trials-workbench__row-badge ${isComplete ? 'trials-workbench__row-badge--complete' : 'trials-workbench__row-badge--in-progress'}">${isComplete ? 'Complete' : 'In Progress'}</span>
+             <span class="trials-workbench__row-meta">${formatDateTime(trial.start_time)}</span>`;
+         row.addEventListener('click', () => selectTrial(trial.id));
+@@ -833,19 +834,51 @@ function renderTelemetryPlots(plotData) {
+ // x-axis is seconds since this trial's *first* EEG reading -- deliberately
+ // not the speed/haptic charts' first-vehicle-motion-relative axis, since EEG
+ // capture starts at trial start, not first motion. Rendered as plain solid
+-// lines (no baseline/stimulation dash split) -- this app's `phase` field
+-// tags haptic-active-vs-not from the driving log, not a research-protocol
+-// baseline period, so a dotted/solid distinction would misrepresent it.
++// lines (no baseline/stimulation dash split) -- within one trial the `phase`
++// field tags which haptic was active, from the driving log. A baseline is a
++// separate drive (haptics off, named "Trial N (baseline)"), not a section
++// of this one, so a dotted/solid split here would misrepresent it.
++// Event markers drawn on the band chart: lane-alert onsets and speed-limit
++// changes (from the trial's trial_events rows). Speed-zone onsets are left
++// off -- there can be hundreds per drive -- and capped so a very long drive
++// can't flood the chart with shapes.
++const EEG_EVENT_MARKERS = {
++    lane_alert: { label: 'Lane alert onset', color: '#D55E00', dash: 'dot' },
++    speed_limit: { label: 'Speed limit change', color: '#888888', dash: 'dash' },
++};
++const EEG_EVENT_MARKER_CAP = 300;
++
++function eegEventMarkerKind(event) {
++    if (event.event_type === 'speed_limit_change') return 'speed_limit';
++    if (event.event_type === 'haptic_onset'
++        && (event.phase === 'left_alert' || event.phase === 'right_alert')) return 'lane_alert';
++    return null;
++}
++
+ function renderBrainwavePlots(eegData) {
+     const { eeg_elapsed, bands, signal_quality } = eegData;
+     const theme = getPlotlyTheme();
+     const BAND_ORDER = ['delta', 'theta', 'alpha', 'beta', 'gamma'];
+ 
+-    Plotly.react('eeg-band-plot', BAND_ORDER.map((band) => ({
++    const markers = (eegData.events || [])
++        .map((event) => ({ kind: eegEventMarkerKind(event), x: event.elapsed }))
++        .filter((marker) => marker.kind)
++        .slice(0, EEG_EVENT_MARKER_CAP);
++    const eventShapes = markers.map((marker) => ({
++        type: 'line', xref: 'x', yref: 'paper', x0: marker.x, x1: marker.x, y0: 0, y1: 1,
++        line: { color: EEG_EVENT_MARKERS[marker.kind].color, width: 1, dash: EEG_EVENT_MARKERS[marker.kind].dash },
++    }));
++    // Legend-only entries so the marker lines are explained on the chart.
++    const eventLegend = [...new Set(markers.map((marker) => marker.kind))].map((kind) => ({
++        x: [null], y: [null], name: EEG_EVENT_MARKERS[kind].label, mode: 'lines', hoverinfo: 'skip',
++        line: { color: EEG_EVENT_MARKERS[kind].color, width: 1, dash: EEG_EVENT_MARKERS[kind].dash },
++    }));
++
++    Plotly.react('eeg-band-plot', [...BAND_ORDER.map((band) => ({
+         x: eeg_elapsed, y: bands[`${band}_rel`], name: band.charAt(0).toUpperCase() + band.slice(1),
+         mode: 'lines', line: { color: EEG_BAND_COLORS[band], width: 2 },
+-    })), {
+-        ...theme.layout, height: 320,
++    })), ...eventLegend], {
++        ...theme.layout, height: 320, shapes: eventShapes,
+         xaxis: { ...theme.axis, title: 'Time since first EEG sample (s)' },
+         yaxis: { ...theme.axis, title: 'Relative band power', range: [0, 1] },
+         hovermode: 'x unified', legend: { orientation: 'h', y: -0.3 },
+diff --git a/Carla/PythonAPI/examples/web/js/test.js b/Carla/PythonAPI/examples/web/js/test.js
+index 534a218..a74d723 100644
+--- a/Carla/PythonAPI/examples/web/js/test.js
++++ b/Carla/PythonAPI/examples/web/js/test.js
+@@ -81,6 +81,7 @@ const el = {
+     flagHaptics:         $('flag-haptics'),
+     flagLaneAssist:      $('flag-lane-assist'),
+     flagSpeedRegulation: $('flag-speed-regulation'),
++    flagBaseline:        $('flag-baseline'),
+     flagAutoRecord:      $('flag-auto-record'),
+     btnPauseSim:         $('btn-pause-sim'),
+     btnStopSim:          $('btn-stop-sim'),
+@@ -900,7 +901,10 @@ function updateSimUI() {
+ 
+     // Feature flags can only be changed before the simulation is started.
+     const flagsLocked = running || connecting;
+-    el.flagHaptics.disabled = flagsLocked;
++    // A baseline drive always runs with haptics off (the server enforces
++    // it), so the haptics toggle has nothing to choose while it's ticked.
++    el.flagHaptics.disabled = flagsLocked || el.flagBaseline.checked;
++    el.flagBaseline.disabled = flagsLocked;
+     el.flagLaneAssist.disabled = flagsLocked;
+     el.flagSpeedRegulation.disabled = flagsLocked;
+ 
+@@ -1200,6 +1204,7 @@ function syncSpeedRegulationForActiveType() {
+ el.activeTypeSelect.addEventListener('change', syncLaneAssistForActiveType);
+ el.activeTypeSelect.addEventListener('change', syncSpeedRegulationForActiveType);
+ el.activeTypeSelect.addEventListener('change', updateSimUI);
++el.flagBaseline.addEventListener('change', updateSimUI);
+ 
+ async function loadScenarios() {
+     try {
+@@ -1338,7 +1343,8 @@ async function runStartSimFlow(runTutorial) {
+         await apiFetch('/api/sim/start', {
+             method: 'POST',
+             body: JSON.stringify({
+-                disable_haptics: !el.flagHaptics.checked,
++                disable_haptics: !el.flagHaptics.checked || el.flagBaseline.checked,
++                baseline: el.flagBaseline.checked,
+                 disable_lane_assist: !el.flagLaneAssist.checked,
+                 disable_speed_regulation: !el.flagSpeedRegulation.checked,
+                 scenario_id: state.selectedScenarioId,
+diff --git a/Carla/PythonAPI/examples/web/test.html b/Carla/PythonAPI/examples/web/test.html
+index 23c3537..40e69d0 100644
+--- a/Carla/PythonAPI/examples/web/test.html
++++ b/Carla/PythonAPI/examples/web/test.html
+@@ -215,6 +215,10 @@
+                         <input type="checkbox" id="flag-speed-regulation" checked />
+                         <span>Enable Speed Regulation</span>
+                     </label>
++                    <label class="sim-flags__item" title="An ordinary drive with haptics forced off. The trial is tagged as a baseline so stimulated drives can be compared against it.">
++                        <input type="checkbox" id="flag-baseline" />
++                        <span>Baseline drive (no haptics)</span>
++                    </label>
+                 </fieldset>
+ 
+                 <!-- Recording (separate from Feature Flags) -->
+diff --git a/EEG_DATA.md b/EEG_DATA.md
+new file mode 100644
+index 0000000..4b0d4a0
+--- /dev/null
++++ b/EEG_DATA.md
+@@ -0,0 +1,21 @@
++# EEG Data
++
++Each drive ("trial") saves three kinds of EEG data:
++
++| What | Where | Notes |
++|------|-------|-------|
++| Band powers, about 10 per second | `brainwave_readings` table, one row per reading | Written while the drive runs. `phase` is the haptic that was active (`neutral`, `attentive_plus`, `left_alert`, ... or `none`), filled in when the drive ends. A missing or invalid value is stored as `NULL` and the row is flagged `exclude = 1`. |
++| Haptic onsets/offsets and speed-limit changes | `trial_events` table | Same clock as the readings (`timestamp_ms`), so the two join directly. |
++| Raw samples from every channel | `Carla/PythonAPI/examples/eeg_raw/trial_<id>_<time>.csv.gz`, path stored in `active_trials.eeg_raw_path` | Load with `pandas.read_csv(path)`. Use this for artifact rejection and re-filtering. |
++
++**Baseline drives.** Tick **Baseline drive (no haptics)** on the Test page before starting the simulation. The drive runs
++with haptics forced off, the trial is tagged `is_baseline = 1`, and every reading is labeled `baseline`. Ask the
++participant to speed up, slow down and so on as in a normal drive; compare the stimulated drives in the same session against it.
++
++Example: mean relative alpha per haptic for one session, ignoring flagged readings.
++```sql
++SELECT r.phase, AVG(r.alpha_rel) AS alpha, COUNT(*) AS n
++FROM brainwave_readings r JOIN trials t ON t.trial_id = r.trial_id
++WHERE t.session_id = 1 AND r.exclude = 0
++GROUP BY r.phase;
++```
+-- 
+2.43.0
+
