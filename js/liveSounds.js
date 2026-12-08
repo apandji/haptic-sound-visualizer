@@ -6,7 +6,7 @@
     const COLORS = ['#8b5cf6', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444'];
     const MAX_READINGS = 3600;
     const $ = id => document.getElementById(id);
-    const ui = Object.fromEntries(['connection', 'participant', 'sound-note', 'connect', 'baseline', 'sound', 'stop', 'export', 'export-summary', 'new-session', 'message', 'current', 'quality', 'quality-placeholder', 'electrode-quality', 'chart', 'segments', 'live-radar', 'radar-status', 'view-heading', 'view-description', 'bands-chart', 'trail-chart', 'timeline-chart', 'blobs-chart'].map(id => [id, $(id)]));
+    const ui = Object.fromEntries(['connection', 'participant', 'sound-note', 'connect', 'baseline', 'sound', 'stop', 'export', 'export-summary', 'new-session', 'message', 'current', 'quality', 'quality-placeholder', 'electrode-quality', 'chart', 'segments', 'live-radar', 'radar-status', 'chart-heading', 'view-heading', 'view-description', 'bands-chart', 'trail-chart', 'timeline-chart', 'blobs-chart'].map(id => [id, $(id)]));
     const freshSession = () => ({ version: 1, id: crypto.randomUUID(), createdAt: new Date().toISOString(), label: '', segments: [] });
     let session;
     try {
@@ -93,12 +93,17 @@
     function selectView(view) {
         if (!VIEWS[view]) return;
         selectedView = view;
+        const isGraph = view === 'graph';
+        document.querySelector('.live-visual-card').classList.toggle('live-visual-card--graph', isGraph);
+        ui['chart-heading'].textContent = isGraph ? 'Live relative band power' : 'Live brainwaves';
         document.querySelectorAll('.live-visual-picker [data-view]').forEach(button => {
             button.setAttribute('aria-pressed', String(button.dataset.view === view));
         });
         Object.keys(VIEWS).forEach(name => { $(`${name}-view`).hidden = name !== view; });
         ui['view-heading'].textContent = VIEWS[view][0];
         ui['view-description'].textContent = VIEWS[view][1];
+        ui['view-heading'].hidden = isGraph;
+        ui['view-description'].hidden = isGraph;
         document.querySelector('.live-visual-stage .live-legend').hidden = view !== 'graph' && view !== 'timeline';
         ui['radar-status'].hidden = view !== 'radar';
         renderSelectedView();

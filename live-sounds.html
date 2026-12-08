@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="css/design-tokens.css">
     <link rel="stylesheet" href="css/chrome.css">
     <link rel="stylesheet" href="css/components/base/signalQualityVisualizer.css">
-    <link rel="stylesheet" href="css/pages/live-sounds.css?v=2026-12-08.2">
+    <link rel="stylesheet" href="css/pages/live-sounds.css?v=2026-12-08.3">
 </head>
 <body>
     <a href="#main-content" class="skip-link">Skip to main content</a>
@@ -47,8 +47,8 @@
                 <div class="live-actions"><button id="export" type="button" disabled>Export full JSON</button><button id="export-summary" type="button" disabled>Export summary CSV</button><button id="new-session" type="button">New session</button></div>
                 <p class="hint">Recordings stay in this browser until you export them. Export before clearing browser data. This page never plays sound.</p>
             </section>
-            <section class="live-card live-visual-card" aria-labelledby="chart-heading">
-                <h2 id="chart-heading">Live brainwaves</h2>
+            <section class="live-card live-visual-card live-visual-card--graph" aria-labelledby="chart-heading">
+                <h2 id="chart-heading">Live relative band power</h2>
                 <div class="live-visual-layout">
                     <nav class="live-visual-picker" aria-label="Brainwave visualization">
                         <button type="button" data-view="graph" aria-pressed="true">Graph</button>
