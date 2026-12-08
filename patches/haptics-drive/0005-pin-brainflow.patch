@@ -1,0 +1,34 @@
+From 24007065cf760c34fef18156b393480ff330e612 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 18:23:44 +0000
+Subject: [PATCH] Pin brainflow to 5.20.1, the version that opens the Ganglion
+ dongle
+
+5.24.0 failed with 'failed to Open Ganglion Device 13' on the lab iMac;
+5.20.1 connected with the same dongle and code.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Bqdd5t2hUgRN9NkG4U2Xve
+---
+ requirements.txt | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/requirements.txt b/requirements.txt
+index 7be74da..9f1b237 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -10,7 +10,10 @@ Pillow
+ mss
+ av
+ websockets
+-brainflow  # optional at runtime (eeg_server.py falls back to --mock without it); needed for real hardware
++# Pinned: 5.24.0 could not open the Ganglion's BLED112 dongle on the lab iMac ("failed to Open Ganglion Device 13");
++# 5.20.1 is the version haptic-sound-visualizer runs and connects with. 5.20.1 imports pkg_resources, hence setuptools<81.
++brainflow==5.20.1  # optional at runtime (eeg_server.py falls back to --mock without it); needed for real hardware
++setuptools<81
+ soundcard ; sys_platform != "win32"
+ ewmh ; sys_platform == "linux"
+ jeepney ; sys_platform == "linux"
+-- 
+2.43.0
+
