@@ -1,0 +1,94 @@
+From 7e0ff507d2934d4e9f45ea3ef89af2c853b70e02 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 18:02:29 +0000
+Subject: [PATCH] EEG: --eeg-port native connects over the computer's own
+ Bluetooth
+
+Uses BrainFlow's GANGLION_NATIVE_BOARD instead of the BLED112 dongle
+route, for machines where the dongle's serial port cannot be opened.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Bqdd5t2hUgRN9NkG4U2Xve
+---
+ Carla/PythonAPI/examples/eeg_service/cli.py       |  7 +++++--
+ Carla/PythonAPI/examples/eeg_service/streaming.py | 12 +++++++++---
+ Carla/PythonAPI/examples/launcher.py              |  7 +++++--
+ 3 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/Carla/PythonAPI/examples/eeg_service/cli.py b/Carla/PythonAPI/examples/eeg_service/cli.py
+index e9f541f..8bf7e12 100644
+--- a/Carla/PythonAPI/examples/eeg_service/cli.py
++++ b/Carla/PythonAPI/examples/eeg_service/cli.py
+@@ -51,8 +51,11 @@ async def main():
+     if state.use_mock:
+         print("Running in MOCK mode (no hardware)")
+     else:
+-        target = state.mac_address or "first board the dongle finds"
+-        print(f"Will connect to Ganglion on {state.serial_port} ({target})")
++        if state.serial_port.strip().lower() == "native":
++            print(f"Will connect to Ganglion over built-in Bluetooth ({state.mac_address or 'first board found'})")
++        else:
++            target = state.mac_address or "first board the dongle finds"
++            print(f"Will connect to Ganglion on {state.serial_port} ({target})")
+ 
+     print(f"Starting WebSocket server on ws://localhost:{args.ws_port}")
+ 
+diff --git a/Carla/PythonAPI/examples/eeg_service/streaming.py b/Carla/PythonAPI/examples/eeg_service/streaming.py
+index 81558d9..8c4966e 100644
+--- a/Carla/PythonAPI/examples/eeg_service/streaming.py
++++ b/Carla/PythonAPI/examples/eeg_service/streaming.py
+@@ -70,9 +70,14 @@ async def start_streaming():
+             print(f"Error starting EEG stream: {msg}")
+             return {"success": False, "error": msg}
+         try:
+-            board_id = BoardIds.GANGLION_BOARD.value
++            # Port "native" means no dongle: BrainFlow talks to the board
++            # over the computer's own Bluetooth. Same board, same channels
++            # and sampling rate, so nothing downstream changes.
++            native = state.serial_port.strip().lower() == "native"
++            board_id = (BoardIds.GANGLION_NATIVE_BOARD if native else BoardIds.GANGLION_BOARD).value
+             params = BrainFlowInputParams()
+-            params.serial_port = state.serial_port
++            if not native:
++                params.serial_port = state.serial_port
+             # Left unset when empty, so BrainFlow discovers the board
+             # through the dongle rather than looking for one fixed address.
+             if state.mac_address:
+@@ -81,7 +86,8 @@ async def start_streaming():
+             state.board = BoardShim(board_id, params)
+             state.board.prepare_session()
+             state.board.start_stream()
+-            print(f"BrainFlow board connected on {state.serial_port}")
++            print("BrainFlow board connected over built-in Bluetooth" if native
++                  else f"BrainFlow board connected on {state.serial_port}")
+         except Exception as e:
+             print(f"Error connecting to board: {e}")
+             return {"success": False, "error": str(e)}
+diff --git a/Carla/PythonAPI/examples/launcher.py b/Carla/PythonAPI/examples/launcher.py
+index b36e234..63c17b3 100644
+--- a/Carla/PythonAPI/examples/launcher.py
++++ b/Carla/PythonAPI/examples/launcher.py
+@@ -19,7 +19,9 @@ EEG:
+                      hardware required). Omit this to connect to a real
+                      Ganglion board over --eeg-port.
+     --eeg-port PORT Serial port for the Ganglion dongle, used only when
+-                     --mock is not set (default: /dev/ttyACM0).
++                     --mock is not set (default: /dev/ttyACM0). Pass
++                     "native" to skip the dongle and use the computer's
++                     own Bluetooth.
+     --eeg-mac MAC   BLE MAC address of the Ganglion board, used only when
+                      --mock-eeg is not set (default: D5:98:F0:93:8E:DC).
+                      Pass "auto" to let BrainFlow find the board through
+@@ -72,7 +74,8 @@ def main():
+         metavar="PORT",
+         default="/dev/ttyACM0",
+         help="serial port for the EEG (Ganglion) dongle, used only when --mock is not set "
+-             "(default: %(default)s)",
++             "(default: %(default)s). Pass 'native' to skip the dongle and use the "
++             "computer's own Bluetooth.",
+     )
+     parser.add_argument(
+         "--eeg-mac",
+-- 
+2.43.0
+
