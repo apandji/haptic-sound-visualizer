@@ -6,7 +6,7 @@
     const COLORS = ['#8b5cf6', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444'];
     const MAX_READINGS = 3600;
     const $ = id => document.getElementById(id);
-    const ui = Object.fromEntries(['connection', 'participant', 'sound-note', 'connect', 'baseline', 'sound', 'stop', 'export', 'export-summary', 'new-session', 'message', 'current', 'quality', 'quality-placeholder', 'electrode-quality', 'chart', 'segments'].map(id => [id, $(id)]));
+    const ui = Object.fromEntries(['connection', 'participant', 'sound-note', 'connect', 'baseline', 'sound', 'stop', 'export', 'export-summary', 'new-session', 'message', 'current', 'quality', 'quality-placeholder', 'electrode-quality', 'chart', 'segments', 'live-radar', 'radar-status', 'view-heading', 'view-description', 'bands-chart', 'trail-chart', 'timeline-chart', 'blobs-chart'].map(id => [id, $(id)]));
     const freshSession = () => ({ version: 1, id: crypto.randomUUID(), createdAt: new Date().toISOString(), label: '', segments: [] });
     let session;
     try {
@@ -21,6 +21,20 @@
     let active = null;
     let lastTimestamp = null;
     let recent = [];
+    let radarRecent = [];
+    let lastRadarDraw = 0;
+    let visualHistory = [];
+    let soundTimeline = [];
+    let soundTimelineLabel = '';
+    let selectedView = 'graph';
+    const VIEWS = {
+        graph: ['Graph', 'Recent relative power across all five EEG bands.'],
+        radar: ['Radar', 'Latest five seconds over the session baseline.'],
+        bands: ['Scrolling bands', 'Five moving tracks show percentage-point changes from baseline.'],
+        trail: ['Radar trail', 'Recent radar shapes fade behind the current reading.'],
+        timeline: ['Sound timeline', 'Band changes since the current or most recent sound started.'],
+        blobs: ['Blobs', 'Five colored blobs grow or shrink with their change from baseline.']
+    };
     let elapsedTimer = null;
     const electrodeQuality = new SignalQualityVisualizer({
         containerId: 'liveElectrodeQuality',
@@ -55,6 +69,40 @@
         const values = segment.readings.map(r => Number(r[field])).filter(Number.isFinite);
         return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
     };
+    function renderLiveRadar() {
+        const baseline = session.segments.find(segment => segment.kind === 'baseline');
+        const baselineValues = baseline ? LiveSoundsRadar.mean(baseline.readings) : null;
+        const now = Date.now();
+        const currentReadings = radarRecent.filter(item => now - item.receivedAt <= 5000).map(item => item.reading);
+        const currentValues = currentReadings.length ? LiveSoundsRadar.mean(currentReadings) : null;
+        LiveSoundsRadar.render(ui['live-radar'], { baseline: baselineValues, current: currentValues });
+        ui['radar-status'].textContent = !baseline
+            ? active?.kind === 'baseline' ? 'Recording baseline. The comparison appears when you stop.' : 'Record a baseline to compare live EEG.'
+            : currentReadings.length ? `Latest ${currentReadings.length} readings compared with the session baseline.` : 'Waiting for live readings; baseline is shown.';
+    }
+    function renderSelectedView() {
+        const baselineSegment = session.segments.find(segment => segment.kind === 'baseline');
+        const baseline = baselineSegment ? LiveSoundsRadar.mean(baselineSegment.readings) : null;
+        const currentReadings = radarRecent.filter(item => Date.now() - item.receivedAt <= 5000).map(item => item.reading);
+        const current = currentReadings.length ? LiveSoundsRadar.mean(currentReadings) : null;
+        const data = { baseline, current, history: visualHistory, timeline: soundTimeline, soundLabel: soundTimelineLabel };
+        if (selectedView === 'graph') drawChart();
+        else if (selectedView === 'radar') renderLiveRadar();
+        else LiveSoundsViews[selectedView](ui[`${selectedView}-chart`], data);
+    }
+    function selectView(view) {
+        if (!VIEWS[view]) return;
+        selectedView = view;
+        document.querySelectorAll('.live-visual-picker [data-view]').forEach(button => {
+            button.setAttribute('aria-pressed', String(button.dataset.view === view));
+        });
+        Object.keys(VIEWS).forEach(name => { $(`${name}-view`).hidden = name !== view; });
+        ui['view-heading'].textContent = VIEWS[view][0];
+        ui['view-description'].textContent = VIEWS[view][1];
+        document.querySelector('.live-visual-stage .live-legend').hidden = view !== 'graph' && view !== 'timeline';
+        ui['radar-status'].hidden = view !== 'radar';
+        renderSelectedView();
+    }
     const csvCell = value => `"${String(value ?? '').replaceAll('"', '""')}"`;
     function download(text, type, filename) {
         const blob = new Blob([text], { type });
@@ -82,7 +130,7 @@
         ui.segments.replaceChildren();
         if (!session.segments.length) {
             const row = ui.segments.insertRow();
-            const cell = row.insertCell(); cell.colSpan = 7; cell.textContent = 'No segments yet';
+            const cell = row.insertCell(); cell.colSpan = 8; cell.textContent = 'No segments yet';
             return;
         }
         const baseline = session.segments.find(s => s.kind === 'baseline');
@@ -96,7 +144,11 @@
             const label = segment.kind === 'sound' ? `Sound ${segment.soundNumber || session.segments.filter(s => s.kind === 'sound' && Date.parse(s.startedAt) <= Date.parse(segment.startedAt)).length}` : 'Baseline';
             const values = [label, new Date(segment.startedAt).toLocaleString(), `${duration}s`, String(segment.readings.length), alpha === null ? '—' : `${(alpha * 100).toFixed(1)}%`, change, segment.note || '—'];
             const row = ui.segments.insertRow();
-            values.forEach(value => { const cell = row.insertCell(); cell.textContent = value; });
+            values.slice(0, 5).forEach(value => { const cell = row.insertCell(); cell.textContent = value; });
+            const radarCell = row.insertCell();
+            radarCell.className = 'live-radar-cell';
+            LiveSoundsRadar.render(radarCell, { baseline: baseline ? LiveSoundsRadar.mean(baseline.readings) : null, current: LiveSoundsRadar.mean(segment.readings), currentLabel: label, compact: true });
+            values.slice(5).forEach(value => { const cell = row.insertCell(); cell.textContent = value; });
         });
     }
     function drawChart() {
@@ -133,7 +185,7 @@
         active = null;
         clearInterval(elapsedTimer);
         ui.current.textContent = 'No segment recording';
-        persist(); renderSegments(); refreshControls();
+        persist(); renderSegments(); renderLiveRadar(); refreshControls();
         if (wasSound && count) ui['sound-note'].value = '';
         message(count ? `Saved ${wasSound ? 'sound' : 'baseline'} segment with ${count} readings. ${wasSound ? 'Describe the next sound and start it when ready.' : 'Describe sound 1 when ready.'}` : 'No EEG readings arrived, so the segment was discarded. Check the connection and try again.');
     }
@@ -149,6 +201,7 @@
     function startPending() {
         if (!pendingKind) return;
         active = { kind: pendingKind, soundNumber: pendingKind === 'sound' ? session.segments.filter(s => s.kind === 'sound').length + 1 : null, startedAt: new Date().toISOString(), note: pendingKind === 'sound' ? ui['sound-note'].value.trim() : '', readings: [] };
+        if (active.kind === 'sound') { soundTimeline = []; soundTimelineLabel = `Sound ${active.soundNumber}`; renderSelectedView(); }
         pendingKind = null;
         lastTimestamp = null;
         ui.current.textContent = `Recording ${active.kind === 'sound' ? `sound ${active.soundNumber}` : 'baseline'}: 0s, 0 readings`;
@@ -164,7 +217,7 @@
         electrodeQuality.stop(); ui['quality-placeholder'].hidden = false;
         ownsStream = false; ready = false; connected = false; pendingKind = null;
         if (ws) { ws.close(); ws = null; }
-        recent = []; drawChart(); ui.quality.textContent = 'Waiting for readings';
+        recent = []; radarRecent = []; visualHistory = []; renderSelectedView(); ui.quality.textContent = 'Waiting for readings';
         ui.connection.textContent = 'Disconnected';
         refreshControls();
     }
@@ -204,7 +257,17 @@
                 const reading = packet.data || {};
                 electrodeQuality.ingestReading(reading);
                 recent.push(reading); if (recent.length > 90) recent.shift();
-                drawChart();
+                const receivedAt = Date.now();
+                radarRecent.push({ reading, receivedAt });
+                radarRecent = radarRecent.filter(item => receivedAt - item.receivedAt <= 5000);
+                if (selectedView === 'graph') drawChart();
+                if (receivedAt - lastRadarDraw >= 250) {
+                    const values = LiveSoundsRadar.mean(radarRecent.map(item => item.reading));
+                    visualHistory.push({ time: receivedAt, values });
+                    visualHistory = visualHistory.filter(item => receivedAt - item.time <= 30000);
+                    if (active?.kind === 'sound') soundTimeline.push({ time: receivedAt, values });
+                    renderSelectedView(); lastRadarDraw = receivedAt;
+                }
                 ui.quality.textContent = `Signal quality: ${reading.signal_quality ?? 'unknown'} · Latest reading: ${new Date(Number(reading.timestamp_ms) || Date.now()).toLocaleTimeString()}`;
                 const timestamp = Number(reading.bf_time ?? reading.timestamp_ms);
                 if (active && Number.isFinite(timestamp) && timestamp !== lastTimestamp) {
@@ -219,11 +282,15 @@
             if (ws !== socket) return;
             finishSegment(); ws = null; connected = false; ready = false; ownsStream = false; pendingKind = null;
             electrodeQuality.stop(); ui['quality-placeholder'].hidden = false;
-            recent = []; drawChart(); ui.quality.textContent = 'Waiting for readings';
+            recent = []; radarRecent = []; visualHistory = []; renderSelectedView(); ui.quality.textContent = 'Waiting for readings';
             ui.connection.textContent = 'Disconnected'; refreshControls();
         };
     }
     ui.participant.value = session.label || '';
+    document.querySelector('.live-visual-picker').addEventListener('click', event => {
+        const button = event.target.closest('[data-view]');
+        if (button) selectView(button.dataset.view);
+    });
     ui.connect.addEventListener('click', connect);
     ui.baseline.addEventListener('click', () => beginSegment('baseline'));
     ui.sound.addEventListener('click', () => beginSegment('sound'));
@@ -237,10 +304,10 @@
     ui['new-session'].addEventListener('click', () => {
         if (session.segments.length && !window.confirm('Start a new session? Export the current recording first if you need it.')) return;
         session = freshSession(); ui.participant.value = ''; ui['sound-note'].value = '';
-        recent = []; drawChart();
+        recent = []; radarRecent = []; visualHistory = []; soundTimeline = []; soundTimelineLabel = ''; renderSelectedView();
         persist(); renderSegments(); refreshControls();
         message(ready ? 'New session ready. Record its baseline now.' : 'New session ready. Connect EEG to record its baseline.');
     });
     window.addEventListener('beforeunload', () => { finishSegment(); if (ownsStream) send('stop'); });
-    renderSegments(); refreshControls(); drawChart();
+    renderSegments(); selectView('graph'); renderLiveRadar(); refreshControls();
 })();

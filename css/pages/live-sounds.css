@@ -24,9 +24,38 @@ body { margin: 0; background: var(--color-bg); color: var(--color-text); font-fa
 .live-legend span::before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; background: #8b5cf6; }
 .live-legend span:nth-child(2)::before { background: #0ea5e9; }.live-legend span:nth-child(3)::before { background: #22c55e; }.live-legend span:nth-child(4)::before { background: #f59e0b; }.live-legend span:nth-child(5)::before { background: #ef4444; }
 #chart { display: block; width: 100%; height: auto; background: var(--color-bg); border-radius: 8px; }
+.live-visual-layout { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 18px; }
+.live-visual-picker { display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--color-border-subtle); padding-right: 12px; }
+.live-visual-picker button { width: 100%; text-align: left; padding: 10px 11px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--color-text); font: inherit; font-size: .88rem; cursor: pointer; }
+.live-visual-picker button:hover { background: var(--color-bg); }
+.live-visual-picker button[aria-pressed="true"] { background: var(--color-bg); border-color: var(--color-accent); font-weight: 700; }
+.live-visual-stage { min-width: 0; }
+.live-visual-stage h3 { margin: 0 0 3px; font-size: 1rem; }
+.live-visual-stage > .hint { margin: 0 0 12px; }
+.live-view { min-height: 340px; }
+.live-view[hidden], .live-legend[hidden] { display: none; }
+.live-view canvas { display: block; width: 100%; height: auto; border-radius: 8px; }
+#radar-view { display: flex; flex-direction: column; justify-content: center; align-items: center; }
+#radar-view[hidden] { display: none; }
+#live-radar { width: min(100%, 360px); }
+#radar-view .live-radar { max-width: 340px; }
+#radar-view .live-radar-legend { align-self: center; }
+.live-radar { display: block; width: 100%; max-width: 240px; height: auto; margin: auto; overflow: visible; }
+.live-radar__grid { fill: none; stroke: var(--color-border-subtle); stroke-width: 0.8; }
+.live-radar__axis { stroke: var(--color-border-subtle); stroke-width: 0.8; }
+.live-radar__label { fill: var(--color-text-muted); font: 8px var(--font-sans); }
+.live-radar__baseline { fill: none; stroke: var(--color-text-muted); stroke-width: 1.7; stroke-dasharray: 3 2; stroke-linejoin: round; }
+.live-radar__current { fill: #0ea5e933; stroke: #0284c7; stroke-width: 2; stroke-linejoin: round; }
+.live-radar-legend { display: flex; flex-wrap: wrap; gap: 12px; align-self: end; font-size: .8rem; color: var(--color-text-muted); }
+.live-radar-legend span::before { content: ''; display: inline-block; width: 16px; margin-right: 5px; vertical-align: middle; border-top: 2px solid; }
+.live-radar-legend__baseline::before { border-color: var(--color-text-muted); border-top-style: dashed; }
+.live-radar-legend__current::before { border-color: #0284c7; }
+.live-radar-cell { min-width: 130px; }
+.live-radar--compact { width: 130px; }
 .live-table-wrap { overflow-x: auto; }
 .live-table-wrap table { border-collapse: collapse; width: 100%; font-size: .88rem; }
 .live-table-wrap th, .live-table-wrap td { text-align: left; padding: 10px; border-bottom: 1px solid var(--color-border-subtle); vertical-align: top; }
 .live-table-wrap td:last-child { min-width: 220px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.live-table-wrap td:nth-child(6) { white-space: pre-wrap; min-width: 130px; }
+.live-table-wrap td:nth-child(7) { white-space: pre-wrap; min-width: 130px; }
 @media (max-width: 800px) { .live-layout { grid-template-columns: 1fr; } .live-layout > .live-card:nth-child(2), .live-quality-card { grid-column: 1; grid-row: auto; } .live-heading { flex-direction: column; } .live-page { padding: 18px 12px 40px; } }
+@media (max-width: 600px) { .live-visual-layout { grid-template-columns: 1fr; } .live-visual-picker { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--color-border-subtle); padding: 0 0 10px; } .live-visual-picker button { width: auto; } }

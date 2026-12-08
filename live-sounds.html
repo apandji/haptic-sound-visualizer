@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="css/design-tokens.css">
     <link rel="stylesheet" href="css/chrome.css">
     <link rel="stylesheet" href="css/components/base/signalQualityVisualizer.css">
-    <link rel="stylesheet" href="css/pages/live-sounds.css?v=2026-11-18.2">
+    <link rel="stylesheet" href="css/pages/live-sounds.css?v=2026-12-08.2">
 </head>
 <body>
     <a href="#main-content" class="skip-link">Skip to main content</a>
@@ -47,10 +47,33 @@
                 <div class="live-actions"><button id="export" type="button" disabled>Export full JSON</button><button id="export-summary" type="button" disabled>Export summary CSV</button><button id="new-session" type="button">New session</button></div>
                 <p class="hint">Recordings stay in this browser until you export them. Export before clearing browser data. This page never plays sound.</p>
             </section>
-            <section class="live-card" aria-labelledby="chart-heading">
-                <h2 id="chart-heading">Live relative band power</h2>
-                <div class="live-legend"><span>Delta</span><span>Theta</span><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
-                <canvas id="chart" width="900" height="350" aria-label="Recent relative EEG band power line chart" role="img"></canvas>
+            <section class="live-card live-visual-card" aria-labelledby="chart-heading">
+                <h2 id="chart-heading">Live brainwaves</h2>
+                <div class="live-visual-layout">
+                    <nav class="live-visual-picker" aria-label="Brainwave visualization">
+                        <button type="button" data-view="graph" aria-pressed="true">Graph</button>
+                        <button type="button" data-view="radar" aria-pressed="false">Radar</button>
+                        <button type="button" data-view="bands" aria-pressed="false">Scrolling bands</button>
+                        <button type="button" data-view="trail" aria-pressed="false">Radar trail</button>
+                        <button type="button" data-view="timeline" aria-pressed="false">Sound timeline</button>
+                        <button type="button" data-view="blobs" aria-pressed="false">Blobs</button>
+                    </nav>
+                    <div class="live-visual-stage">
+                        <h3 id="view-heading">Graph</h3>
+                        <p id="view-description" class="hint">Recent relative power across all five EEG bands.</p>
+                        <div class="live-legend"><span>Delta</span><span>Theta</span><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
+                        <div id="graph-view" class="live-view"><canvas id="chart" width="900" height="350" aria-label="Recent relative EEG band power line chart" role="img"></canvas></div>
+                        <div id="radar-view" class="live-view" hidden>
+                            <div id="live-radar"></div>
+                            <div class="live-radar-legend"><span class="live-radar-legend__baseline">Session baseline</span><span class="live-radar-legend__current">Latest 5 seconds</span></div>
+                        </div>
+                        <div id="bands-view" class="live-view" hidden><canvas id="bands-chart" width="900" height="400" role="img" aria-label="Scrolling band changes from baseline"></canvas></div>
+                        <div id="trail-view" class="live-view" hidden><canvas id="trail-chart" width="900" height="400" role="img" aria-label="Recent radar outlines over baseline"></canvas></div>
+                        <div id="timeline-view" class="live-view" hidden><canvas id="timeline-chart" width="900" height="400" role="img" aria-label="Current sound EEG band timeline"></canvas></div>
+                        <div id="blobs-view" class="live-view" hidden><canvas id="blobs-chart" width="900" height="400" role="img" aria-label="Five colored blobs sized by change from baseline"></canvas></div>
+                        <p id="radar-status" class="hint" role="status">Record a baseline to compare live EEG.</p>
+                    </div>
+                </div>
                 <p id="quality" class="hint">Waiting for readings</p>
                 <p class="hint">Band power is a rolling EEG estimate, not a raw waveform. Movement, poor contact, and changing volume can alter readings.</p>
             </section>
@@ -62,12 +85,14 @@
         </div>
         <section class="live-card" aria-labelledby="segments-heading">
             <h2 id="segments-heading">Recorded segments</h2>
-            <div class="live-table-wrap"><table><thead><tr><th>Type</th><th>Started</th><th>Duration</th><th>Readings</th><th>Mean alpha</th><th>Change vs baseline</th><th>Notes</th></tr></thead><tbody id="segments"><tr><td colspan="7">No segments yet</td></tr></tbody></table></div>
+            <div class="live-table-wrap"><table><thead><tr><th>Type</th><th>Started</th><th>Duration</th><th>Readings</th><th>Mean alpha</th><th>Radar snapshot</th><th>Change vs baseline</th><th>Notes</th></tr></thead><tbody id="segments"><tr><td colspan="8">No segments yet</td></tr></tbody></table></div>
         </section>
     </main>
     <script src="js/modules/eegQualityConfig.js"></script>
     <script src="js/components/base/signalQualityVisualizer.js"></script>
-    <script src="js/liveSounds.js?v=2026-11-21.1"></script>
+    <script src="js/liveSoundsRadar.js?v=2026-12-08.1"></script>
+    <script src="js/liveSoundsViews.js?v=2026-12-08.1"></script>
+    <script src="js/liveSounds.js?v=2026-12-08.2"></script>
     <script src="js/appNav.js"></script>
 </body>
 </html>
