@@ -1,0 +1,268 @@
+From 0f8cb9cd10fd15b61163b2651daab1bd792df15c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 17:45:53 +0000
+Subject: [PATCH] Show live brainwave activity under the speed chart on the
+ Test page
+
+Live Telemetry now has a second chart: relative power of the five EEG
+bands over a rolling 60 seconds. It is fed by the same live readings as
+the signal-quality table, so it runs whenever the headset is streaming,
+including before a drive starts. Missing values are drawn as gaps.
+
+The live stream now carries all five relative band powers; it previously
+sent only theta, alpha and beta.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Bqdd5t2hUgRN9NkG4U2Xve
+---
+ Carla/PythonAPI/examples/carla_backend/eeg.py |   6 +-
+ .../tests/test_eeg_readings_events.py         |  12 ++
+ .../PythonAPI/examples/web/css/pages/test.css |  18 +++
+ Carla/PythonAPI/examples/web/js/test.js       | 114 ++++++++++++++++++
+ Carla/PythonAPI/examples/web/test.html        |   6 +
+ 5 files changed, 155 insertions(+), 1 deletion(-)
+
+diff --git a/Carla/PythonAPI/examples/carla_backend/eeg.py b/Carla/PythonAPI/examples/carla_backend/eeg.py
+index e599821..3ae2eaf 100644
+--- a/Carla/PythonAPI/examples/carla_backend/eeg.py
++++ b/Carla/PythonAPI/examples/carla_backend/eeg.py
+@@ -133,9 +133,13 @@ def _handle_eeg_message(payload: dict):
+         "signal_quality": data.get("signal_quality"),
+         "channel_metrics": data.get("channel_metrics", []),
+         "source": data.get("source"),
+-        "alpha_rel": data.get("alpha_rel"),
++        # All five relative band powers -- the Test page's live brainwave
++        # chart (under the speed chart in Live Telemetry) plots these.
++        "delta_rel": data.get("delta_rel"),
+         "theta_rel": data.get("theta_rel"),
++        "alpha_rel": data.get("alpha_rel"),
+         "beta_rel": data.get("beta_rel"),
++        "gamma_rel": data.get("gamma_rel"),
+     })
+ 
+ 
+diff --git a/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+index 8744f53..ee5c0dc 100644
+--- a/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
++++ b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+@@ -318,6 +318,18 @@ def test_readings_reach_the_database_while_the_trial_is_running(live_trial):
+     assert backend_state._eeg_current_trial is None
+ 
+ 
++def test_live_broadcast_carries_all_five_relative_bands(live_trial, monkeypatch):
++    """The Test page's live brainwave chart plots these straight off the stream."""
++    sent = []
++    monkeypatch.setattr(backend_eeg, "broadcast", lambda event, payload: sent.append((event, payload)))
++    _feed([_ms(0)])
++
++    event, payload = sent[-1]
++    assert event == "eeg"
++    assert {f"{band}_rel" for band in BANDS} <= set(payload)
++    assert payload["timestamp_ms"] == _ms(0)
++
++
+ def test_readings_are_ignored_when_no_trial_is_live(live_trial):
+     backend_eeg.end_trial_eeg(live_trial)
+     _feed([_ms(0)])
+diff --git a/Carla/PythonAPI/examples/web/css/pages/test.css b/Carla/PythonAPI/examples/web/css/pages/test.css
+index 1ac6656..f080a22 100644
+--- a/Carla/PythonAPI/examples/web/css/pages/test.css
++++ b/Carla/PythonAPI/examples/web/css/pages/test.css
+@@ -545,6 +545,24 @@
+     height: 100% !important;
+ }
+ 
++/* Live brainwave chart, directly under the speed chart */
++.chart-container--eeg {
++    height: 220px;
++    margin-top: var(--space-3, 12px);
++}
++
++.chart-container__empty {
++    position: absolute;
++    inset: 0;
++    display: flex;
++    align-items: center;
++    justify-content: center;
++    margin: 0;
++    color: var(--color-text-muted);
++    font-size: var(--text-sm, 0.875rem);
++    pointer-events: none;
++}
++
+ /* ============== Haptic activity bars ============== */
+ .haptic-bars {
+     display: flex;
+diff --git a/Carla/PythonAPI/examples/web/js/test.js b/Carla/PythonAPI/examples/web/js/test.js
+index a74d723..f99cb01 100644
+--- a/Carla/PythonAPI/examples/web/js/test.js
++++ b/Carla/PythonAPI/examples/web/js/test.js
+@@ -5,6 +5,7 @@
+  */
+ 
+ import { MultiTrackPreview, computeSlotWeights, SLOT_ORDER as MIX_SLOT_ORDER } from './hapticMix.js';
++import { EEG_BAND_COLORS } from './modules/plotlyTheme.js';
+ import { getStoredSessionId, setStoredSessionId, clearStoredSessionId, getStoredBootId, setStoredBootId, lockBodyScroll, unlockBodyScroll } from './common.js';
+ 
+ const API = 'http://127.0.0.1:8765';
+@@ -365,6 +366,107 @@ function pushChartPoint(speed, limit, timestamp) {
+     chart.update('none');
+ }
+ 
++// ── Live brainwave chart ─────────────────────────────────────────────────────
++// Relative power of the five EEG bands over a rolling 60 s window, fed by the
++// same 'eeg' SSE readings that drive the signal-quality table. It runs
++// whenever the headset is streaming, not only during a trial, so the signal
++// can be watched before the drive starts. Readings arrive ~10/s; the chart
++// is redrawn at most a few times a second to keep the page light.
++const EEG_BANDS = ['delta', 'theta', 'alpha', 'beta', 'gamma'];
++const EEG_CHART_MAX_POINTS = 600;        // ~10 Hz × 60 s
++const EEG_CHART_REDRAW_MS = 250;
++
++const eegChartLabels = [];
++const eegBandData = Object.fromEntries(EEG_BANDS.map((band) => [band, []]));
++let eegChart;
++let eegChartLastDraw = 0;
++
++function initEegChart() {
++    const c = getChartColors();
++    const tickFont = { size: 10, family: 'var(--font-mono, monospace)' };
++    eegChart = new Chart(document.getElementById('eeg-chart').getContext('2d'), {
++        type: 'line',
++        data: {
++            labels: eegChartLabels,
++            datasets: EEG_BANDS.map((band) => ({
++                label: band.charAt(0).toUpperCase() + band.slice(1),
++                data: eegBandData[band],
++                borderColor: EEG_BAND_COLORS[band],
++                backgroundColor: 'transparent',
++                borderWidth: 1.5,
++                pointRadius: 0,
++                pointHoverRadius: 3,
++                tension: 0.3,
++                fill: false,
++            })),
++        },
++        options: {
++            responsive: true,
++            maintainAspectRatio: false,
++            animation: false,
++            interaction: { mode: 'index', intersect: false },
++            plugins: {
++                legend: {
++                    display: true,
++                    position: 'top',
++                    align: 'end',
++                    labels: {
++                        boxWidth: 12, boxHeight: 2, font: { size: 11, family: 'var(--font-mono, monospace)' },
++                        color: c.tick, usePointStyle: true, pointStyle: 'line',
++                    },
++                },
++                tooltip: {
++                    callbacks: {
++                        label: (ctx) => `${ctx.dataset.label}: ${ctx.parsed.y !== null ? ctx.parsed.y.toFixed(2) : '—'}`,
++                    },
++                },
++            },
++            scales: {
++                x: {
++                    type: 'category',
++                    ticks: { maxTicksLimit: 7, color: c.tick, font: tickFont, maxRotation: 0 },
++                    grid: { color: c.grid },
++                    border: { color: c.grid },
++                },
++                y: {
++                    min: 0,
++                    suggestedMax: 0.6,
++                    ticks: { color: c.tick, font: tickFont },
++                    grid: { color: c.grid },
++                    border: { color: c.grid },
++                    title: { display: true, text: 'Relative band power', color: c.tick, font: { size: 10 } },
++                },
++            },
++        },
++    });
++}
++
++function pushEegPoint(data) {
++    const values = EEG_BANDS.map((band) => data[`${band}_rel`]);
++    // A reading with no band powers at all (e.g. an older server) adds nothing.
++    if (!eegChart || values.every((v) => typeof v !== 'number')) return;
++
++    const tsSeconds = typeof data.timestamp_ms === 'number' ? data.timestamp_ms / 1000 : Date.now() / 1000;
++    eegChartLabels.push(formatTimestamp(tsSeconds));
++    EEG_BANDS.forEach((band, i) => {
++        // A missing value is drawn as a gap, never as zero.
++        eegBandData[band].push(typeof values[i] === 'number' ? values[i] : null);
++    });
++    if (eegChartLabels.length > EEG_CHART_MAX_POINTS) {
++        eegChartLabels.shift();
++        EEG_BANDS.forEach((band) => eegBandData[band].shift());
++    }
++
++    const emptyNote = document.getElementById('eeg-chart-empty');
++    if (emptyNote && !emptyNote.hidden) emptyNote.hidden = true;
++
++    const now = Date.now();
++    if (now - eegChartLastDraw >= EEG_CHART_REDRAW_MS) {
++        eegChartLastDraw = now;
++        eegChart.update('none');
++    }
++}
++
+ function formatTimestamp(ts) {
+     const d = new Date(ts * 1000);
+     const mm = String(d.getMinutes()).padStart(2, '0');
+@@ -385,6 +487,16 @@ function refreshChartColors() {
+     chart.options.scales.y.title.color = c.tick;
+     chart.options.plugins.legend.labels.color = c.tick;
+     chart.update('none');
++
++    if (!eegChart) return;
++    for (const axis of [eegChart.options.scales.x, eegChart.options.scales.y]) {
++        axis.ticks.color = c.tick;
++        axis.grid.color = c.grid;
++        axis.border.color = c.grid;
++    }
++    eegChart.options.scales.y.title.color = c.tick;
++    eegChart.options.plugins.legend.labels.color = c.tick;
++    eegChart.update('none');
+ }
+ 
+ // Observe theme changes for chart recolor
+@@ -648,6 +760,7 @@ function renderEegHints(items) {
+ 
+ function handleEeg(data) {
+     eegLastMessageAt = Date.now();
++    pushEegPoint(data);
+     const hints = emptyEegHints();
+     (data.channel_metrics || []).forEach((ch, i) => {
+         const idx = typeof ch.channel_index === 'number' ? ch.channel_index : i;
+@@ -2098,6 +2211,7 @@ async function fetchInitialStatus() {
+ 
+ // ── Init ──────────────────────────────────────────────────────────────────────
+ initChart();
++initEegChart();
+ goToStep(WIZARD_STEP_1);
+ updateSimUI();
+ updateSessionUI();
+diff --git a/Carla/PythonAPI/examples/web/test.html b/Carla/PythonAPI/examples/web/test.html
+index 40e69d0..97424f5 100644
+--- a/Carla/PythonAPI/examples/web/test.html
++++ b/Carla/PythonAPI/examples/web/test.html
+@@ -458,6 +458,12 @@
+                     <canvas id="speed-chart"></canvas>
+                 </div>
+ 
++                <!-- Live brainwave chart: relative band power, rolling 60 s -->
++                <div class="chart-container chart-container--eeg" role="img" aria-label="Real-time brainwave band power chart">
++                    <canvas id="eeg-chart"></canvas>
++                    <p id="eeg-chart-empty" class="chart-container__empty">Waiting for EEG signal…</p>
++                </div>
++
+                 <!-- Haptic activity bars -->
+                 <div class="haptic-bars" aria-label="Haptic activity">
+                     <!-- Overlap: live-driven while running, draggable audition while paused -->
+-- 
+2.43.0
+

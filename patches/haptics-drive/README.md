@@ -1,13 +1,14 @@
 # haptics-drive: per-reading EEG, events, raw signal, baseline drives
 
 A change to `washu-dev/haptics-drive`, delivered here because the session that
-wrote it could not push to that repository. It is one commit on top of
+wrote it could not push to that repository. It is two commits on top of
 haptics-drive `main` at `72e8ee0` ("Restore README content and formatting").
 
 | File | What it is |
 |------|------------|
-| `eeg-readings-events-baseline.bundle` | The commit itself, as a git bundle. Use this. |
-| `0001-eeg-readings-events-raw-baseline.patch` | The same change as a readable patch, as a fallback. |
+| `eeg-readings-events-baseline.bundle` | Both commits, as a git bundle. Use this. |
+| `0001-eeg-readings-events-raw-baseline.patch` | First commit as a readable patch, as a fallback. |
+| `0002-live-brainwave-chart.patch` | Second commit (live brainwave chart) as a patch, as a fallback. |
 
 ## What changed
 
@@ -16,6 +17,7 @@ haptics-drive `main` at `72e8ee0` ("Restore README content and formatting").
 - **Haptic onsets/offsets and speed-limit changes are stored as events** (`trial_events`), on the same clock as the readings.
 - **Raw EEG samples are saved per trial** to `Carla/PythonAPI/examples/eeg_raw/trial_<id>_<time>.csv.gz`.
 - **Baseline drives:** a "Baseline drive (no haptics)" checkbox on the Test page. Haptics are forced off and the trial is tagged.
+- **Live brainwave chart:** Live Telemetry on the Test page shows the five EEG bands over a rolling 60 seconds, under the speed chart.
 - **Analyze** reads the new rows, marks lane alerts and speed-limit changes on the band chart, and badges baseline trials.
 
 `EEG_DATA.md` in haptics-drive (added by this change) describes the tables and has an example query.
@@ -36,8 +38,18 @@ git checkout eeg-readings-events-baseline
 git push -u origin eeg-readings-events-baseline
 ```
 
+**Already have the branch** (from an earlier version of this bundle)? Update it instead, while on the branch:
+
+```bash
+git pull --ff-only ../haptic-sound-visualizer/patches/haptics-drive/eeg-readings-events-baseline.bundle eeg-readings-events-baseline
+```
+
+```bash
+git push
+```
+
 Fallback, if the bundle cannot be fetched: `git checkout -b eeg-readings-events-baseline origin/main`, then
-`git am ../haptic-sound-visualizer/patches/haptics-drive/0001-eeg-readings-events-raw-baseline.patch`.
+`git am ../haptic-sound-visualizer/patches/haptics-drive/000*.patch`.
 
 ## Run sheet
 
@@ -56,6 +68,7 @@ python ./Carla/PythonAPI/examples/launcher.py --mock-eeg --mock-carla
 In the browser: create a session, go through to Simulation Control, tick **Baseline drive (no haptics)**, start the
 simulation, let it run for a minute, stop it. Untick the box and do a second, normal drive. Then open Analyze and check:
 
+- during each drive, Live Telemetry shows a moving brainwave chart under the speed chart;
 - both trials are listed, the first with a **Baseline** badge;
 - the normal drive's band chart shows dotted lane-alert markers;
 - `Carla/PythonAPI/examples/eeg_raw/` contains one `.csv.gz` per trial.
@@ -78,7 +91,7 @@ Repeat the baseline drive and the normal drive, then check the same three things
 
 ## What was and was not verified
 
-Verified in a Linux cloud session: the full test suite (210 passed, 1 skipped), a mock session with a baseline drive
+Verified in a Linux cloud session: the full test suite (211 passed, 1 skipped), a mock session with a baseline drive
 and a normal drive, the Test and Analyze pages in a browser, and the raw-recording code against BrainFlow's built-in
 simulated board.
 
