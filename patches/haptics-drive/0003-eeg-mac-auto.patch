@@ -1,0 +1,228 @@
+From abf795310aeaab84f1e05c01fc26791f7e2027bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 17:52:43 +0000
+Subject: [PATCH] Let the Ganglion be found through the dongle with --eeg-mac
+ auto
+
+The launcher always connected to one fixed Bluetooth address unless a
+different one was typed in. haptic-sound-visualizer sets no address and
+lets BrainFlow find the board through the dongle. `--eeg-mac auto` now
+does the same here. The default address is unchanged.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Bqdd5t2hUgRN9NkG4U2Xve
+---
+ Carla/PythonAPI/examples/carla_backend/eeg.py |  7 +-
+ Carla/PythonAPI/examples/eeg_service/cli.py   | 14 +++-
+ .../examples/eeg_service/streaming.py         |  5 +-
+ Carla/PythonAPI/examples/launcher.py          | 14 ++--
+ .../tests/test_eeg_readings_events.py         | 77 +++++++++++++++++++
+ 5 files changed, 106 insertions(+), 11 deletions(-)
+
+diff --git a/Carla/PythonAPI/examples/carla_backend/eeg.py b/Carla/PythonAPI/examples/carla_backend/eeg.py
+index 3ae2eaf..3ca1437 100644
+--- a/Carla/PythonAPI/examples/carla_backend/eeg.py
++++ b/Carla/PythonAPI/examples/carla_backend/eeg.py
+@@ -46,8 +46,11 @@ def launch_eeg_server():
+         cmd.append("--mock")
+     elif state.EEG_SERIAL_PORT:
+         cmd += ["--port", state.EEG_SERIAL_PORT]
+-        if state.EEG_MAC_ADDRESS:
+-            cmd += ["--mac-address", state.EEG_MAC_ADDRESS]
++        # Always passed, even when empty: an empty/"auto" address tells
++        # eeg_server.py to let BrainFlow find the board through the dongle
++        # (how haptic-sound-visualizer connects) instead of falling back to
++        # its own built-in default address.
++        cmd += ["--mac-address", state.EEG_MAC_ADDRESS or "auto"]
+     try:
+         # No stdout/stderr redirect -- the child inherits this process's
+         # console so every print from eeg_server.py (and brainflow/websockets
+diff --git a/Carla/PythonAPI/examples/eeg_service/cli.py b/Carla/PythonAPI/examples/eeg_service/cli.py
+index 0b22f96..e9f541f 100644
+--- a/Carla/PythonAPI/examples/eeg_service/cli.py
++++ b/Carla/PythonAPI/examples/eeg_service/cli.py
+@@ -17,7 +17,8 @@ from .state import state
+ def parse_args():
+     p = argparse.ArgumentParser(description="EEG WebSocket Server for brainwave streaming")
+     p.add_argument("--port", type=str, default="/dev/ttyACM0", help="Serial port for Ganglion dongle")
+-    p.add_argument("--mac-address", type=str, default="D5:98:F0:93:8E:DC", help="Ganglion BLE MAC address")
++    p.add_argument("--mac-address", type=str, default="D5:98:F0:93:8E:DC",
++                   help="Ganglion BLE MAC address; 'auto' (or empty) lets BrainFlow find the board through the dongle")
+     p.add_argument("--ws-port", type=int, default=8765, help="WebSocket server port (default 8765)")
+     p.add_argument("--mock", action="store_true", help="Use mock data (no hardware required)")
+     p.add_argument("--update-interval", type=float, default=0.1, help="Update interval in seconds (default 0.1 = 10Hz)")
+@@ -31,11 +32,17 @@ def parse_args():
+     return p.parse_args()
+ 
+ 
++def normalize_mac_address(value: str) -> str:
++    """'' for "find the board automatically" ('auto', empty, or blank), else the address as given."""
++    value = (value or "").strip()
++    return "" if value.lower() == "auto" else value
++
++
+ async def main():
+     args = parse_args()
+ 
+     state.serial_port = args.port
+-    state.mac_address = args.mac_address
++    state.mac_address = normalize_mac_address(args.mac_address)
+     state.use_mock = args.mock
+     state.update_interval = args.update_interval
+     state.window_sec = args.window_sec
+@@ -44,7 +51,8 @@ async def main():
+     if state.use_mock:
+         print("Running in MOCK mode (no hardware)")
+     else:
+-        print(f"Will connect to Ganglion on {state.serial_port}")
++        target = state.mac_address or "first board the dongle finds"
++        print(f"Will connect to Ganglion on {state.serial_port} ({target})")
+ 
+     print(f"Starting WebSocket server on ws://localhost:{args.ws_port}")
+ 
+diff --git a/Carla/PythonAPI/examples/eeg_service/streaming.py b/Carla/PythonAPI/examples/eeg_service/streaming.py
+index c1f0bd6..81558d9 100644
+--- a/Carla/PythonAPI/examples/eeg_service/streaming.py
++++ b/Carla/PythonAPI/examples/eeg_service/streaming.py
+@@ -73,7 +73,10 @@ async def start_streaming():
+             board_id = BoardIds.GANGLION_BOARD.value
+             params = BrainFlowInputParams()
+             params.serial_port = state.serial_port
+-            params.mac_address = state.mac_address
++            # Left unset when empty, so BrainFlow discovers the board
++            # through the dongle rather than looking for one fixed address.
++            if state.mac_address:
++                params.mac_address = state.mac_address
+ 
+             state.board = BoardShim(board_id, params)
+             state.board.prepare_session()
+diff --git a/Carla/PythonAPI/examples/launcher.py b/Carla/PythonAPI/examples/launcher.py
+index cd0ec14..b36e234 100644
+--- a/Carla/PythonAPI/examples/launcher.py
++++ b/Carla/PythonAPI/examples/launcher.py
+@@ -21,7 +21,9 @@ EEG:
+     --eeg-port PORT Serial port for the Ganglion dongle, used only when
+                      --mock is not set (default: /dev/ttyACM0).
+     --eeg-mac MAC   BLE MAC address of the Ganglion board, used only when
+-                     --mock is not set (default: D5:98:F0:93:8E:DC).
++                     --mock-eeg is not set (default: D5:98:F0:93:8E:DC).
++                     Pass "auto" to let BrainFlow find the board through
++                     the dongle.
+ 
+ CARLA:
+     --mock-carla    Run the driving simulation in mock mode: no real CARLA
+@@ -76,8 +78,9 @@ def main():
+         "--eeg-mac",
+         metavar="MAC",
+         default="D5:98:F0:93:8E:DC",
+-        help="BLE MAC address of the Ganglion board, used only when --mock is not set "
+-             "(default: %(default)s)",
++        help="BLE MAC address of the Ganglion board, used only when --mock-eeg is not set "
++             "(default: %(default)s). Pass 'auto' to let BrainFlow find the board through "
++             "the dongle instead, as haptic-sound-visualizer does.",
+     )
+     parser.add_argument(
+         "--mock-carla",
+@@ -98,8 +101,9 @@ def main():
+ 
+     carla_server.state.EEG_MOCK = args.mock_eeg
+     carla_server.state.EEG_SERIAL_PORT = args.eeg_port
+-    carla_server.state.EEG_MAC_ADDRESS = args.eeg_mac
+-    print(f"[Launcher] EEG: {'mock mode' if args.mock_eeg else f'connecting to {args.eeg_port} ({args.eeg_mac})'}")
++    eeg_mac = "" if args.eeg_mac.strip().lower() in ("", "auto") else args.eeg_mac.strip()
++    carla_server.state.EEG_MAC_ADDRESS = eeg_mac
++    print(f"[Launcher] EEG: {'mock mode' if args.mock_eeg else f'connecting to {args.eeg_port} ({eeg_mac or chr(39) + 'auto' + chr(39) + ': first board the dongle finds'})'}")
+ 
+     carla_server.state.CARLA_MOCK = args.mock_carla
+     print(f"[Launcher] CARLA: {'mock mode (synthetic driving, no server required)' if args.mock_carla else 'connecting to a real CARLA server on localhost:2000'}")
+diff --git a/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+index ee5c0dc..b837f50 100644
+--- a/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
++++ b/Carla/PythonAPI/examples/tests/test_eeg_readings_events.py
+@@ -390,6 +390,83 @@ def test_raw_path_is_recorded_only_if_the_file_exists(live_trial):
+     assert db_store.get_trial(live_trial)["eeg_raw_path"] == raw_path
+ 
+ 
++# ---------------------------------------------------------------------------
++# Board address: fixed, or found automatically through the dongle
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("given, expected", [
++    ("auto", ""), ("AUTO", ""), ("", ""), ("  ", ""), ("D5:98:F0:93:8E:DC", "D5:98:F0:93:8E:DC"),
++])
++def test_normalize_mac_address(given, expected):
++    from eeg_service import cli
++    assert cli.normalize_mac_address(given) == expected
++
++
++@pytest.mark.parametrize("configured, passed", [("", "auto"), ("AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF")])
++def test_eeg_server_is_launched_with_the_configured_address(monkeypatch, configured, passed):
++    launched = []
++
++    class FakeProc:
++        pid = 1
++
++    monkeypatch.setattr(backend_eeg.subprocess, "Popen", lambda cmd, **kwargs: launched.append(cmd) or FakeProc())
++    monkeypatch.setattr(backend_state, "EEG_MOCK", False)
++    monkeypatch.setattr(backend_state, "EEG_SERIAL_PORT", "COM5")
++    monkeypatch.setattr(backend_state, "EEG_MAC_ADDRESS", configured)
++    monkeypatch.setattr(backend_state, "_eeg_proc", None)
++
++    backend_eeg.launch_eeg_server()
++
++    cmd = launched[0]
++    assert cmd[cmd.index("--port") + 1] == "COM5"
++    assert cmd[cmd.index("--mac-address") + 1] == passed
++
++
++@pytest.mark.parametrize("address, expect_set", [("", False), ("AA:BB:CC:DD:EE:FF", True)])
++def test_board_address_is_only_set_when_one_is_given(monkeypatch, address, expect_set):
++    import asyncio
++    from eeg_service import streaming
++
++    created = []
++
++    class FakeParams:
++        def __init__(self):
++            self.serial_port = ""
++            self.mac_address = ""
++
++    class FakeBoard:
++        def __init__(self, board_id, params):
++            created.append(params)
++
++        def prepare_session(self): pass
++        def start_stream(self): pass
++        def stop_stream(self): pass
++        def release_session(self): pass
++
++    class FakeIds:
++        class GANGLION_BOARD:
++            value = 1
++
++    fresh = EEGServerState()
++    fresh.use_mock = False
++    fresh.serial_port = "COM5"
++    fresh.mac_address = address
++    monkeypatch.setattr(streaming, "state", fresh)
++    monkeypatch.setattr(streaming, "BRAINFLOW_AVAILABLE", True)
++    monkeypatch.setattr(streaming, "BrainFlowInputParams", FakeParams)
++    monkeypatch.setattr(streaming, "BoardShim", FakeBoard)
++    monkeypatch.setattr(streaming, "BoardIds", FakeIds)
++
++    async def run():
++        result = await streaming.start_streaming()
++        await streaming.stop_streaming()
++        return result
++
++    assert asyncio.run(run())["success"] is True
++    assert created[0].serial_port == "COM5"
++    assert (created[0].mac_address == address) and (bool(created[0].mac_address) == expect_set)
++
++
+ # ---------------------------------------------------------------------------
+ # eeg_service.raw_recorder
+ # ---------------------------------------------------------------------------
+-- 
+2.43.0
+

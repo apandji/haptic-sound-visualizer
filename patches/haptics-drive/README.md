@@ -1,14 +1,15 @@
 # haptics-drive: per-reading EEG, events, raw signal, baseline drives
 
 A change to `washu-dev/haptics-drive`, delivered here because the session that
-wrote it could not push to that repository. It is two commits on top of
+wrote it could not push to that repository. It is three commits on top of
 haptics-drive `main` at `72e8ee0` ("Restore README content and formatting").
 
 | File | What it is |
 |------|------------|
-| `eeg-readings-events-baseline.bundle` | Both commits, as a git bundle. Use this. |
+| `eeg-readings-events-baseline.bundle` | All three commits, as a git bundle. Use this. |
 | `0001-eeg-readings-events-raw-baseline.patch` | First commit as a readable patch, as a fallback. |
 | `0002-live-brainwave-chart.patch` | Second commit (live brainwave chart) as a patch, as a fallback. |
+| `0003-eeg-mac-auto.patch` | Third commit (`--eeg-mac auto`) as a patch, as a fallback. |
 
 ## What changed
 
@@ -80,7 +81,8 @@ python ./Carla/PythonAPI/examples/launcher.py --eeg-port COM5
 ```
 
 Replace `COM5` with the Ganglion dongle's port. The launcher's default port is a Linux path and will not work on
-Windows. If the headset is not the one whose Bluetooth address is the launcher default, also pass `--eeg-mac`.
+Windows. If the headset is not the one whose Bluetooth address is the launcher default, add `--eeg-mac auto` to let
+the dongle find the board (as haptic-sound-visualizer does), or `--eeg-mac` followed by the board's address.
 
 Repeat the baseline drive and the normal drive, then check the same three things, plus:
 
@@ -91,7 +93,7 @@ Repeat the baseline drive and the normal drive, then check the same three things
 
 ## What was and was not verified
 
-Verified in a Linux cloud session: the full test suite (211 passed, 1 skipped), a mock session with a baseline drive
+Verified in a Linux cloud session: the full test suite (220 passed, 1 skipped), a mock session with a baseline drive
 and a normal drive, the Test and Analyze pages in a browser, and the raw-recording code against BrainFlow's built-in
 simulated board.
 
